@@ -46,7 +46,7 @@ class Profile(TimestampMixin, Base):
     email: Mapped[str] = mapped_column(String, nullable=False, unique=True)
     display_name: Mapped[str | None] = mapped_column(String)
     role: Mapped[str] = mapped_column(String, default="user", nullable=False)
-    credits_balance: Mapped[int] = mapped_column(Integer, default=500, nullable=False)
+    credits_balance: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     is_disabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     __table_args__ = (CheckConstraint("role in ('user','admin')"), CheckConstraint("credits_balance >= 0"))
 

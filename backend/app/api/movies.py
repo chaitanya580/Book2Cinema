@@ -362,7 +362,8 @@ def build_estimate(db: Session, m: Movie) -> tuple[costs.ProductionEstimate, lis
         sb = latest_storyboard(db, sc.id)
         versions.append(f"{sc.id}:{sb.version if sb else 0}:{sb.status if sb else '-'}")
         shots = (sb.shots if sb else None) or [{"duration_sec": float(sc.duration_sec)}]
-        video_secs = sum(costs.video_billed_seconds(float(s.get("duration_sec") or 4)) for s in shots)
+        durs = [float(s.get("duration_sec") or 4) for s in shots]
+        video_secs = sum(costs.video_billed_seconds(sum(durs[i] for i in seg)) for seg in costs.plan_segments(durs))
         chars = len(sc.narration or "") + sum(len(d.get("line", "")) for d in sc.dialogue or [])
         items.append(costs.SceneEstimate(
             str(sc.id), sc.scene_number, sc.title, float(sc.duration_sec), image_cents=0,

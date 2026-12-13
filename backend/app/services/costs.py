@@ -101,3 +101,23 @@ class ProductionEstimate:
 def video_billed_seconds(duration: float) -> int:
     """Most image-to-video models bill in fixed 5s/10s clips."""
     return 5 if duration <= 5.5 else 10
+
+
+def plan_segments(shot_durations: list[float], max_len: float = 10.0) -> list[list[int]]:
+    """Group consecutive storyboard shots into video-generation segments of at most ``max_len`` seconds.
+
+    Image-to-video models bill fixed 5s/10s clips, so generating one clip per short shot would waste
+    money. Shots remain the composition guide inside each segment's prompt.
+    """
+    segs: list[list[int]] = []
+    cur: list[int] = []
+    total = 0.0
+    for i, d in enumerate(shot_durations):
+        if cur and total + d > max_len:
+            segs.append(cur)
+            cur, total = [], 0.0
+        cur.append(i)
+        total += d
+    if cur:
+        segs.append(cur)
+    return segs or [[0]]

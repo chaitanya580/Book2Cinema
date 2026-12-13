@@ -35,10 +35,9 @@ def ensure_profile(db: Session, user_id: uuid.UUID, email: str, display_name: st
         ledger.grant(db, user_id, s.signup_credits, f"signup:{user_id}", "Welcome credits")
         db.commit()
         db.refresh(profile)
-    elif profile.credits_balance == 0 and not db.scalar(
-            select(ledger.CreditTransaction.id).where(ledger.CreditTransaction.idempotency_key == f"signup:{user_id}")):
-        # profile created by the Supabase signup trigger: grant welcome credits once
-        profile.credits_balance = 0
+    elif not db.scalar(select(ledger.CreditTransaction.id)
+                       .where(ledger.CreditTransaction.idempotency_key == f"signup:{user_id}")):
+        # profile created by the Supabase signup trigger: grant welcome credits exactly once
         ledger.grant(db, user_id, s.signup_credits, f"signup:{user_id}", "Welcome credits")
         db.commit()
         db.refresh(profile)

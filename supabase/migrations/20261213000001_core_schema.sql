@@ -21,7 +21,7 @@ create table public.profiles (
   email           text not null,
   display_name    text,
   role            text not null default 'user' check (role in ('user','admin')),
-  credits_balance integer not null default 500 check (credits_balance >= 0),  -- 1 credit = $0.01
+  credits_balance integer not null default 0 check (credits_balance >= 0),  -- 1 credit = $0.01; welcome credits granted via credit_transactions
   is_disabled     boolean not null default false,
   created_at      timestamptz not null default now(),
   updated_at      timestamptz not null default now()

@@ -22,7 +22,7 @@ from app.jobs import queue
 from app.providers.base import PermanentProviderError
 from app.providers.registry import Providers, get_providers
 from app.schemas.story import ChapterAnalysis, SceneScript, ScenePlanItem, StoryAnalysisData
-from app.services import ledger
+from app.services import costs, ledger
 from app.services.assembly import SceneInput, VoiceLine, assemble
 from app.services.chapters import detect_chapters
 from app.services.continuity import check_scene
@@ -447,23 +447,26 @@ def h_produce_scene(ctx: Ctx) -> dict:
     style = STYLE_LABELS.get(settings.get("visual_style", ""), "")
     shots = sb.shots or [{"shot_number": 1, "description": sc.description, "duration_sec": float(sc.duration_sec),
                           "camera_angle": "", "framing": "", "camera_movement": ""}]
-    steps = len(shots) + 2 + len(sc.dialogue or [])
     step = 0
-    # 1. video, one clip per storyboard shot, conditioned on the approved key frame
-    for i, shot in enumerate(shots):
-        key = f"clip:{sc.id}:r{run}:shot{i}"
+    # 1. video: shots grouped into <=10s segments, each conditioned on the approved key frame
+    segments = costs.plan_segments([float(x.get("duration_sec") or 4) for x in shots])
+    steps = len(segments) + 2 + len(sc.dialogue or [])
+    for i, seg in enumerate(segments):
+        key = f"clip:{sc.id}:r{run}:seg{i}"
         if ledger.find_asset(db, key) is None:
-            ctx.progress(100 * step / steps, f"Scene {sc.scene_number}: generating shot {i + 1}/{len(shots)}")
-            prompt = (f"{shot['description']}. Camera: {shot.get('framing', '')} {shot.get('camera_angle', '')}, "
-                      f"{shot.get('camera_movement', '')}. Scene: {sc.visual_description}. Lighting: {sb.lighting}. "
-                      f"Style: {style}. Keep every character's appearance identical to the reference frame.")
-            res = ctx.providers.video.generate(prompt=prompt, start_image=frame, out=ctx.work / f"shot{i}.mp4",
-                                               duration_sec=float(shot.get("duration_sec") or 4),
+            ctx.progress(100 * step / steps, f"Scene {sc.scene_number}: generating clip {i + 1}/{len(segments)}")
+            parts = [shots[j] for j in seg]
+            beats = " Then ".join(f"{p['description']} ({p.get('framing', '')} {p.get('camera_angle', '')}, "
+                                  f"{p.get('camera_movement', '')})" for p in parts)
+            prompt = (f"{beats}. Scene: {sc.visual_description}. Lighting: {sb.lighting}. Style: {style}. "
+                      "Keep every character's appearance identical to the reference frame.")
+            res = ctx.providers.video.generate(prompt=prompt, start_image=frame, out=ctx.work / f"seg{i}.mp4",
+                                               duration_sec=sum(float(p.get("duration_sec") or 4) for p in parts),
                                                aspect_ratio=settings.get("aspect_ratio", "16:9"),
                                                motion_hint=sc.scene_number + i)
             ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="video_clip", key=key,
-                              storage_key=f"{base}/shot_{i:02d}", movie_id=movie.id, scene_id=sc.id, job_id=job.id,
-                              prompt=prompt, metadata={"order": i, "run": run})
+                              storage_key=f"{base}/clip_{i:02d}", movie_id=movie.id, scene_id=sc.id, job_id=job.id,
+                              prompt=prompt, metadata={"order": i, "run": run, "shots": seg})
             db.commit()
         step += 1
     # 2. narration + dialogue voices
@@ -555,8 +558,9 @@ def h_assemble_movie(ctx: Ctx) -> dict:
     for sc in scenes:
         sb = latest_storyboard(db, sc.id)
         clips = []
-        for i in range(len((sb.shots if sb else None) or [1])):
-            a = _asset(db, f"clip:{sc.id}:r{run}:shot{i}")
+        shot_d = [float(x.get("duration_sec") or 4) for x in ((sb.shots if sb else None) or [{}])]
+        for i in range(len(costs.plan_segments(shot_d))):
+            a = _asset(db, f"clip:{sc.id}:r{run}:seg{i}")
             simulated |= a.is_simulated
             clips.append(ctx.storage.download_to(a.storage_path, ctx.work / f"s{sc.scene_number}_c{i}"
                                                  f"{Path(a.storage_path).suffix}"))
