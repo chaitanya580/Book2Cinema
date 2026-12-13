@@ -19,11 +19,13 @@ from app.core.logging import log
 from app.db.models import (Book, BookChapter, Character, CharacterReference, GeneratedAsset, GenerationJob, Movie,
                            MovieRender, Scene, Screenplay, Storyboard, StoryAnalysis, UsageRecord)
 from app.jobs import queue
+from app.db.session import SessionLocal
 from app.providers.base import PermanentProviderError, TransientProviderError
+from app.providers.media import prediction_store
 from app.providers.registry import Providers, get_providers
 from app.schemas.story import ChapterAnalysis, SceneScript, ScenePlanItem, StoryAnalysisData
 from app.services import costs, ffmpeg, ledger
-from app.services.assembly import SceneInput, VoiceLine, assemble
+from app.services.assembly import SceneInput, VoiceLine, assemble, poster_from_art
 from app.services.chapters import detect_chapters
 from app.services.continuity import check_scene
 from app.services.extraction import ExtractionError, extract_book
@@ -191,6 +193,7 @@ def h_generate_character_image(ctx: Ctx) -> dict:
         res = ctx.providers.image.generate(prompt=prompt, out=ctx.work / "char.png", aspect_ratio="1:1",
                                            reference_images=[], operation="character_image", title=char.name,
                                            subtitle=char.name)
+        verify_media(res.path, "image", res.provider or res.usage.provider)
         asset = ledger.save_asset(db, user_id=char.user_id, result=res, asset_type="character_image", key=key,
                                   storage_key=f"{char.user_id}/characters/{char.id}/{job.id}", character_id=char.id,
                                   job_id=job.id, prompt=prompt, metadata={"style": style})
@@ -308,20 +311,25 @@ def scene_dict(sc: Scene) -> dict:
             "dialogue": sc.dialogue, "narration": sc.narration, "duration_sec": float(sc.duration_sec)}
 
 
-def character_reference_files(ctx: Ctx, book_id: uuid.UUID, names: list[str]) -> list[tuple[Path, str]]:
-    """Primary (approved) reference images of the characters in a scene, in the scene's own order."""
-    out = []
+def approved_references(ctx: Ctx, book_id: uuid.UUID, names: list[str]) -> tuple[list[tuple[Path, str]], list[str]]:
+    """Returns ([(file, name)] of approved references, [names whose look is not approved / has no image])."""
+    out, missing = [], []
     chars = ctx.db.scalars(select(Character).where(Character.book_id == book_id, Character.name.in_(names))).all()
     chars = sorted(chars, key=lambda c: names.index(c.name))
     for c in chars:
-        ref = ctx.db.scalar(select(CharacterReference).where(CharacterReference.character_id == c.id,
-                                                             CharacterReference.is_primary.is_(True)))
-        if ref is not None:
-            dest = ctx.work / "refs" / f"{c.id}{Path(ref.asset.storage_path).suffix}"
-            if not dest.exists():
-                ctx.storage.download_to(ref.asset.storage_path, dest)
-            out.append((dest, c.name))
-    return out
+        ref = None
+        if c.approved:
+            ref = ctx.db.scalar(select(CharacterReference).where(CharacterReference.character_id == c.id,
+                                                                 CharacterReference.is_primary.is_(True),
+                                                                 CharacterReference.approved.is_(True)))
+        if ref is None:
+            missing.append(c.name)
+            continue
+        dest = ctx.work / "refs" / f"{c.id}{Path(ref.asset.storage_path).suffix}"
+        if not dest.exists():
+            ctx.storage.download_to(ref.asset.storage_path, dest)
+        out.append((dest, c.name))
+    return out, missing
 
 
 def h_generate_storyboard(ctx: Ctx) -> dict:
@@ -348,7 +356,7 @@ def h_generate_storyboard(ctx: Ctx) -> dict:
         ledger.record_usage(db, user_id=movie.user_id, usage=r.usage, movie_id=movie.id, job_id=job.id,
                             idempotency_key=f"usage:{job.id}:sb{sc.id}")
         data = r.value
-        refs = character_reference_files(ctx, movie.book_id, sc.characters)
+        refs, unapproved = approved_references(ctx, movie.book_id, sc.characters)
         asset = ledger.find_asset(db, key)
         if asset is None:
             res = ctx.providers.image.generate(
@@ -357,10 +365,12 @@ def h_generate_storyboard(ctx: Ctx) -> dict:
                 reference_labels=[n for _, n in refs],
                 operation="storyboard_image", title=f"Scene {sc.scene_number} — {sc.title}",
                 subtitle=", ".join(sc.characters))
+            verify_media(res.path, "image", res.provider or res.usage.provider)
             asset = ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="storyboard_image", key=key,
                                       storage_key=f"{movie.user_id}/movies/{movie.id}/storyboards/{sc.id}_v{version}",
                                       movie_id=movie.id, scene_id=sc.id, job_id=job.id, prompt=data.key_frame_prompt,
-                                      metadata={"character_references": [n for _, n in refs]})
+                                      metadata={"character_references": [n for _, n in refs],
+                                                "references_unapproved": unapproved})
         for old in db.scalars(select(Storyboard).where(Storyboard.scene_id == sc.id)).all():
             old.status = "superseded"
         db.add(Storyboard(scene_id=sc.id, movie_id=movie.id, user_id=movie.user_id, version=version,
@@ -442,11 +452,27 @@ def resolve_voice(ctx: Ctx, char: Character | None, speaker: str, narrator_voice
     return vid
 
 
-def verify_media(path: Path, kind: str) -> float:
+def verify_media(path: Path, kind: str, provider: str = "unknown") -> float:
     """A provider's file must exist, be non-empty and decode as the expected media before it is stored.
     Returns its duration. Raises a retryable error otherwise (a truncated download is usually transient)."""
+    try:
+        return _verify_media(path, kind)
+    except TransientProviderError as e:
+        e.provider = provider
+        raise
+
+
+def _verify_media(path: Path, kind: str) -> float:
     if not path.exists() or path.stat().st_size == 0:
         raise TransientProviderError(f"{kind} output file is missing or empty")
+    if kind == "image":
+        from PIL import Image, UnidentifiedImageError
+        try:
+            with Image.open(path) as im:
+                im.verify()
+        except (UnidentifiedImageError, OSError) as e:
+            raise TransientProviderError("image output is not a readable image") from e
+        return 0.0
     try:
         info = ffmpeg.probe(path)
         dur = ffmpeg.duration(path)
@@ -513,7 +539,7 @@ def h_produce_scene(ctx: Ctx) -> dict:
                                                duration_sec=sum(float(p.get("duration_sec") or 4) for p in parts),
                                                aspect_ratio=settings.get("aspect_ratio", "16:9"),
                                                motion_hint=sc.scene_number + i)
-            verify_media(res.path, "video")
+            verify_media(res.path, "video", res.provider or res.usage.provider)
             ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="video_clip", key=key,
                               storage_key=f"{base}/clip_{i:02d}", movie_id=movie.id, scene_id=sc.id, job_id=job.id,
                               prompt=prompt, metadata={"order": i, "run": run, "shots": seg})
@@ -533,7 +559,7 @@ def h_produce_scene(ctx: Ctx) -> dict:
             voice = resolve_voice(ctx, chars.get(speaker), speaker, settings.get("narrator_voice", ""))
             res = ctx.providers.voice.synthesize(text=text, voice=voice, out=ctx.work / f"voice{i}.mp3",
                                                  operation="narration" if speaker == "Narrator" else "dialogue")
-            verify_media(res.path, "voice")
+            verify_media(res.path, "voice", res.provider or res.usage.provider)
             ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="voice", key=key,
                               storage_key=f"{base}/voice_{i:02d}", movie_id=movie.id, scene_id=sc.id, job_id=job.id,
                               prompt=text, metadata={"order": i, "speaker": speaker, "text": text, "voice": voice,
@@ -546,7 +572,7 @@ def h_produce_scene(ctx: Ctx) -> dict:
         ctx.progress(100 * step / steps, f"Scene {sc.scene_number}: sound design")
         res = ctx.providers.sfx.generate(prompt=sc.audio_instructions or "room tone",
                                          seconds=min(30.0, float(sc.duration_sec)), out=ctx.work / "sfx.mp3")
-        verify_media(res.path, "sfx")
+        verify_media(res.path, "sfx", res.provider or res.usage.provider)
         ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="sfx", key=key,
                           storage_key=f"{base}/sfx", movie_id=movie.id, scene_id=sc.id, job_id=job.id,
                           prompt=sc.audio_instructions, metadata={"run": run})
@@ -575,7 +601,7 @@ def h_generate_music(ctx: Ctx) -> dict:
                   f"Themes: {', '.join(a.get('themes', []))}. Gentle, cinematic, no vocals, leaves room for dialogue.")
         ctx.progress(30, "Composing the score")
         res = ctx.providers.music.compose(prompt=prompt, seconds=seconds, out=ctx.work / "music.mp3")
-        verify_media(res.path, "music")
+        verify_media(res.path, "music", res.provider or res.usage.provider)
         ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="music", key=key,
                           storage_key=f"{movie.user_id}/movies/{movie.id}/run{run}/music", movie_id=movie.id,
                           job_id=job.id, prompt=prompt, metadata={"run": run})
@@ -588,6 +614,44 @@ def _asset(db: Session, key: str) -> GeneratedAsset:
     if a is None:
         raise JobFailed(f"required asset missing: {key.split(':')[0]}")
     return a
+
+
+def analysis_for(db: Session, movie: Movie) -> StoryAnalysis | None:
+    return db.get(StoryAnalysis, movie.analysis_id) if movie.analysis_id else None
+
+
+def generate_poster_art(ctx: Ctx, movie: Movie, run: int, analysis: StoryAnalysis | None) -> Path | None:
+    """Title-free key art from the real image model, conditioned on the approved references of the main
+    characters. Demo image providers are not used for posters: the frame-grab poster stays."""
+    if ctx.providers.image.is_simulated:
+        return None
+    db = ctx.db
+    key = f"poster_art:{movie.id}:r{run}"
+    asset = ledger.find_asset(db, key)
+    if asset is None:
+        settings = movie.settings or {}
+        data = analysis.data if analysis else {}
+        mains = [c.get("name") for c in data.get("characters", []) if c.get("importance") == "main"][:2]
+        refs, _ = approved_references(ctx, movie.book_id, [n for n in mains if n])
+        prompt = (f"Theatrical film poster key art, portrait 2:3, no text, no letters, no logos. "
+                  f"Film adapted from the book: {data.get('logline') or movie.title}. "
+                  f"Setting: {str(data.get('setting') or '')[:200]}. Tone: {data.get('tone') or ''}. "
+                  f"Featuring {', '.join(n for _, n in refs) or 'the story’s central image'}, composed for a poster, "
+                  f"dramatic lighting, empty space at the bottom for the title. "
+                  f"Style: {STYLE_LABELS.get(settings.get('visual_style', ''), '')}")
+        ctx.progress(12, "Painting the poster")
+        res = ctx.providers.image.generate(prompt=prompt, out=ctx.work / "poster_art.png", aspect_ratio="2:3",
+                                           reference_images=[p for p, _ in refs],
+                                           reference_labels=[n for _, n in refs], operation="poster_image",
+                                           title=movie.title)
+        verify_media(res.path, "image", res.provider or res.usage.provider)
+        asset = ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="poster_art", key=key,
+                                  storage_key=f"{movie.user_id}/movies/{movie.id}/run{run}/poster_art",
+                                  movie_id=movie.id, job_id=ctx.job.id, prompt=prompt,
+                                  metadata={"run": run, "character_references": [n for _, n in refs]})
+        db.commit()
+        return res.path
+    return ctx.storage.download_to(asset.storage_path, ctx.work / f"poster_art{Path(asset.storage_path).suffix}")
 
 
 def h_assemble_movie(ctx: Ctx) -> dict:
@@ -630,7 +694,7 @@ def h_assemble_movie(ctx: Ctx) -> dict:
             simulated |= a.is_simulated
             p = ctx.storage.download_to(a.storage_path, ctx.work / f"s{sc.scene_number}_v{a.metadata_['order']}"
                                                                     f"{Path(a.storage_path).suffix}")
-            voices.append(VoiceLine(p, a.metadata_["text"], a.metadata_["speaker"]))
+            voices.append(VoiceLine(p, a.metadata_["text"], a.metadata_["speaker"], words=a.metadata_.get("words")))
         sfx_a = ledger.find_asset(db, f"sfx:{sc.id}:r{run}")
         sfx = ctx.storage.download_to(sfx_a.storage_path, ctx.work / f"s{sc.scene_number}_sfx"
                                                                     f"{Path(sfx_a.storage_path).suffix}") if sfx_a else None
@@ -642,6 +706,7 @@ def h_assemble_movie(ctx: Ctx) -> dict:
                          includes_simulated=simulated)
     db.add(render)
     db.commit()
+    poster_art = generate_poster_art(ctx, movie, run, analysis_for(db, movie))
     ctx.progress(15, "Rendering scenes with FFmpeg")
     notes = []
     if simulated:
@@ -663,6 +728,10 @@ def h_assemble_movie(ctx: Ctx) -> dict:
         render.status, render.error_message = "failed", str(e)[:1000]
         db.commit()
         raise JobFailed(f"render failed: {e}") from e
+    poster_source = "frame from the rendered movie"
+    if poster_art is not None:
+        poster_from_art(poster_art, result.poster, result.thumbnail, movie.title, book.title if book else movie.title)
+        poster_source = "AI key art"
     ctx.progress(90, "Uploading and verifying the final movie")
     base = f"{movie.user_id}/movies/{movie.id}/run{run}/final"
     storage = ctx.storage
@@ -680,7 +749,8 @@ def h_assemble_movie(ctx: Ctx) -> dict:
                                   storage_path=f"{base}/{name}", mime_type=mime,
                                   size_bytes=storage.size(f"{base}/{name}"),
                                   duration_sec=result.duration if typ == "final_video" else None, provider="ffmpeg",
-                                  is_simulated=simulated, idempotency_key=f"final:{movie.id}:r{run}:{typ}"))
+                                  is_simulated=simulated, idempotency_key=f"final:{movie.id}:r{run}:{typ}",
+                                  metadata_={"source": poster_source} if typ in ("poster", "thumbnail") else {}))
     render.status, render.verified_at = "verified", utcnow()
     render.video_path, render.subtitle_path = f"{base}/movie.mp4", f"{base}/subtitles.vtt"
     render.poster_path, render.thumbnail_path = f"{base}/poster.jpg", f"{base}/thumbnail.jpg"
@@ -750,14 +820,44 @@ HANDLERS: dict[str, Callable[[Ctx], dict]] = {
 }
 
 
+class JobPredictionStore:
+    """Keeps paid-for Replicate prediction ids on the job row (``result.replicate_predictions``), written in
+    its own committed transaction the moment a prediction is created, so it survives a crash or retry."""
+
+    def __init__(self, job_id: uuid.UUID) -> None:
+        self.job_id = job_id
+
+    def _load(self, db: Session) -> GenerationJob | None:
+        return db.get(GenerationJob, self.job_id)
+
+    def get(self, key: str) -> str | None:
+        with SessionLocal() as db:
+            j = self._load(db)
+            return ((j.result or {}).get("replicate_predictions") or {}).get(key) if j else None
+
+    def set(self, key: str, prediction_id: str) -> None:
+        with SessionLocal() as db:
+            j = self._load(db)
+            if j is None:
+                return
+            res = dict(j.result or {})
+            preds = dict(res.get("replicate_predictions") or {})
+            preds[key] = prediction_id
+            res["replicate_predictions"] = preds
+            j.result = res
+            db.commit()
+
+
 def run_job(db: Session, job: GenerationJob) -> dict:
     s = get_settings()
     work = s.work_dir / str(job.id)
     work.mkdir(parents=True, exist_ok=True)
     ctx = Ctx(db=db, job=job, providers=get_providers(), storage=get_storage(), work=work)
+    token = prediction_store.set(JobPredictionStore(job.id))
     try:
         log(logger, logging.INFO, "job started", job_id=str(job.id), job_type=job.job_type, attempt=job.retry_count)
         return HANDLERS[job.job_type](ctx)
     finally:
+        prediction_store.reset(token)
         if job.job_type != "assemble_movie" or job.status != queue.PENDING:
             shutil.rmtree(work, ignore_errors=True)

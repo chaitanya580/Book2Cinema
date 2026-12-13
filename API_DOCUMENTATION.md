@@ -138,3 +138,16 @@ The limiter is in-process. Put a shared limiter (for example at the edge or in R
 Other changes:
 - `MovieSettings.narrator_voice` (optional provider voice id).
 - Assets now include `references` (`character_references`, `references_used`, `references_prompt_only`) on storyboard frames.
+
+## Added in Phase 3
+
+- **`production_kind`** on `GET /api/movies`, `GET /api/movies/{id}`, `GET /api/movies/{id}/production` (inside `movie`) and `GET /api/movies/{id}/theatre` (inside `movie`):
+  `{"kind": "ai_completed" | "mixed_completed" | "demo_completed" | "partially_completed" | "failed" | "in_progress" | "draft", "label", "scenes_produced", "scenes_total", ...facts}`. Derived from recorded assets, usage and render (see PROVIDERS.md → Production kinds).
+- **`GET /api/admin/overview`** changes:
+  - `usage[]` rows now have `real_calls`, `demo_calls`, `failed_calls` and `cost_source` (`reported` | `estimated` | `none`); `cost_cents` counts real calls only.
+  - `real_call_success[]`: `{provider, succeeded, failed, success_rate}` for real providers only (`success_rate` is `null` without calls).
+  - `movies_by_kind`: counts of finished movies by production kind.
+  - `estimated_cost_cents` now sums real calls only.
+- **`GET /api/system/status`** → `providers.production_mode` (`auto` | `ai` | `demo`).
+- Storyboard frame assets carry `metadata.references_unapproved`; posters and thumbnails carry `metadata.source` (`AI key art` or `frame from the rendered movie`); a `poster_art` asset is recorded when a real image model painted the poster.
+- ElevenLabs voice assets carry `metadata.words` (`[[word, start, end]]`), used for subtitle timing.

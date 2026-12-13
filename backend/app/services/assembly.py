@@ -20,7 +20,7 @@ from app.core.config import get_settings
 from app.core.logging import log
 from app.providers.demo import _font
 from app.services import ffmpeg
-from app.services.subtitles import Cue, write_srt, write_vtt
+from app.services.subtitles import Cue, cues_from_words, write_srt, write_vtt
 
 logger = logging.getLogger("b2c.assembly")
 FADE = 0.6
@@ -39,6 +39,8 @@ class VoiceLine:
     text: str
     speaker: str
     duration: float = 0.0
+    words: list | None = None  # [[word, start, end]] from the voice provider, when it returns timings
+    start: float = 0.0
 
 
 @dataclass
@@ -98,7 +100,11 @@ def _render_scene(sc: SceneInput, work: Path, w: int, h: int, fps: int) -> Path:
     t = LEAD_IN
     for v in sc.voices:
         v.duration = ffmpeg.duration(v.path)
-        sc.cues.append(Cue(t, t + v.duration, v.text, v.speaker))
+        v.start = t
+        if v.words:  # real word timings → cues cut where the words are actually spoken
+            sc.cues += cues_from_words(v.words, t, v.speaker)
+        else:
+            sc.cues.append(Cue(t, t + v.duration, v.text, v.speaker))
         t += v.duration + GAP
     voice_end = (t - GAP + TAIL) if sc.voices else 0
     sc.duration = round(max(sc.planned_duration, voice_end, 3.0), 2)
@@ -117,7 +123,7 @@ def _render_scene(sc: SceneInput, work: Path, w: int, h: int, fps: int) -> Path:
     a_parts, a_labels = [], []
     for i, v in enumerate(sc.voices):
         args += ["-i", str(v.path)]
-        delay = int(sc.cues[i].start * 1000)
+        delay = int(v.start * 1000)
         a_parts.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,adelay={delay}|{delay},"
                        f"volume=1.6[va{i}]")
         a_labels.append(f"[va{i}]")
@@ -228,6 +234,18 @@ def assemble(*, scenes: list[SceneInput], music: Path | None, work: Path, title:
     info = verify(final, expected_duration=total, width=w, height=h)
     return AssemblyResult(final, srt, vtt, poster, thumb, float(info["format"]["duration"]), w, h,
                           final.stat().st_size, _sha256(final), info)
+
+
+def poster_from_art(art: Path, poster: Path, thumbnail: Path, title: str, book_title: str) -> None:
+    """Poster (800x1200, title added here, never by the image model) and 16:9 thumbnail from AI key art."""
+    _make_poster(art, poster, title, book_title)
+    img = Image.open(art).convert("RGB")
+    tw, th = 640, 360
+    scale = max(tw / img.width, th / img.height)
+    img = img.resize((max(tw, int(img.width * scale)), max(th, int(img.height * scale))))
+    left = (img.width - tw) // 2
+    top = max(0, min(img.height - th, int(img.height * 0.22) - th // 2))  # faces sit in the upper third
+    img.crop((left, top, left + tw, top + th)).save(thumbnail, "JPEG", quality=85)
 
 
 def _make_poster(frame: Path, out: Path, title: str, book_title: str) -> None:

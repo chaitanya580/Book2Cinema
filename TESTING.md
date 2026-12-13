@@ -93,6 +93,18 @@ The backend counterpart is `tests/test_story_analysis.py`.
 
 Sample books in all three formats live in `samples/`. Regenerate them with `backend/scripts/make_sample_books.py`.
 
+## Real-provider end-to-end run (needs keys; costs money)
+
+Not part of CI. With all three provider keys set on a running API:
+
+```bash
+cd backend && python scripts/real_run.py --api http://localhost:8000 --book ../samples/robert_of_sicily.pdf \
+    --email you@example.com --password '...' --signup --runtime 60 --max-cost-usd 15 --yes
+```
+
+Without keys it refuses to start; with `--allow-demo` it runs the same steps on demo providers (free) and
+exits 5 because the result is "Demo completed", not an AI production.
+
 ## Last recorded results
 
 See the Status section of README.md.

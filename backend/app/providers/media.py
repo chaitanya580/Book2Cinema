@@ -3,10 +3,14 @@ ElevenLabs (voice, music, sound effects)."""
 from __future__ import annotations
 
 import base64
+import contextvars
+import hashlib
+import json
 import logging
 import time
 from abc import abstractmethod
 from pathlib import Path
+from typing import Protocol
 
 import httpx
 
@@ -61,6 +65,23 @@ def _data_uri(path: Path) -> str:
 
 
 # --------------------------------------------------------------------------- Replicate
+class PredictionStore(Protocol):
+    """Remembers which Replicate prediction a job already paid for, so a retry collects it instead of
+    creating (and paying for) a new one."""
+    def get(self, key: str) -> str | None: ...
+    def set(self, key: str, prediction_id: str) -> None: ...
+
+
+# Set by the job runner for the duration of one job (see app.jobs.handlers.run_job).
+prediction_store: contextvars.ContextVar[PredictionStore | None] = contextvars.ContextVar("prediction_store",
+                                                                                          default=None)
+
+
+def prediction_key(model: str, inputs: dict) -> str:
+    blob = json.dumps({"model": model, "input": inputs}, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:32]
+
+
 class ReplicateClient:
     API = "https://api.replicate.com/v1"
 
@@ -78,7 +99,13 @@ class ReplicateClient:
                 raise classify_http_error("replicate", r)
             return r.json()
 
-        pred = call_with_retries(create, provider="replicate")
+        store = prediction_store.get()
+        key = prediction_key(model, inputs)
+        pred = self._resume(store.get(key)) if store else None
+        if pred is None:
+            pred = call_with_retries(create, provider="replicate")
+            if store and pred.get("id"):
+                store.set(key, pred["id"])
         deadline = time.monotonic() + self.poll_timeout
         while pred.get("status") not in ("succeeded", "failed", "canceled"):
             if time.monotonic() > deadline:
@@ -98,6 +125,22 @@ class ReplicateClient:
         if not isinstance(url, str):
             raise PermanentProviderError("replicate returned no output")
         return url
+
+    def _resume(self, prediction_id: str | None) -> dict | None:
+        """The earlier prediction for the same request, unless it failed or no longer exists."""
+        if not prediction_id:
+            return None
+        try:
+            r = self.http.get(f"{self.API}/predictions/{prediction_id}")
+        except httpx.HTTPError:
+            return None
+        if r.status_code >= 300:
+            return None
+        pred = r.json()
+        if pred.get("status") in ("failed", "canceled"):
+            return None
+        log(logger, logging.INFO, "resuming replicate prediction", status=pred.get("status"))
+        return pred
 
     def check(self) -> dict:
         """Verifies the token without running a model (GET /v1/account)."""
@@ -259,6 +302,17 @@ class ElevenLabsClient:
         return {"ok": True, "detail": "Key accepted." + (f" {left:,} characters left this period." if left is not
                                                           None else "")}
 
+    def post_json(self, path: str, body: dict, params: dict | None = None) -> dict:
+        def call() -> dict:
+            r = self.http.post(f"{self.API}{path}", json=body, params=params or {})
+            if r.status_code >= 300:
+                raise classify_http_error("elevenlabs", r)
+            try:
+                return r.json()
+            except ValueError as e:
+                raise TransientProviderError("elevenlabs returned a malformed JSON response") from e
+        return call_with_retries(call, provider="elevenlabs")
+
     def post_audio(self, path: str, body: dict, out: Path, params: dict | None = None) -> Path:
         def call() -> bytes:
             r = self.http.post(f"{self.API}{path}", json=body, params=params or {})
@@ -295,18 +349,36 @@ class ElevenLabsVoice(VoiceProvider):
         return [v for v in out if v["id"]]
 
     def synthesize(self, *, text: str, voice: str, out: Path, operation: str = "voice") -> MediaResult:
+        """Text-to-speech with character timings (``/with-timestamps``), so subtitles can be cut where each
+        word is actually spoken. Request and response shapes follow the official elevenlabs-python SDK
+        (``convert_with_timestamps``: ``audio_base64`` + ``alignment``)."""
         require(text, "text")
         if len(text) > 5000:
             raise PermanentProviderError("voice line too long (5000 characters max)")
         started = time.monotonic()
-        self.client.post_audio(f"/text-to-speech/{voice or self.narrator}",
-                               {"text": text, "model_id": self.model,
-                                "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}},
-                               out, params={"output_format": "mp3_44100_128"})
+        data = self.client.post_json(f"/text-to-speech/{voice or self.narrator}/with-timestamps",
+                                     {"text": text, "model_id": self.model,
+                                      "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}},
+                                     params={"output_format": "mp3_44100_128"})
+        try:
+            audio = base64.b64decode(data.get("audio_base64") or "", validate=True)
+        except ValueError as e:
+            raise TransientProviderError("elevenlabs returned undecodable audio") from e
+        if not audio:
+            raise TransientProviderError("elevenlabs returned empty audio")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(audio)
+        meta: dict = {}
+        al = data.get("alignment") or {}
+        if al.get("characters") and al.get("character_start_times_seconds"):
+            from app.services.subtitles import words_from_alignment
+            meta["words"] = words_from_alignment(al["characters"], al["character_start_times_seconds"],
+                                                 al.get("character_end_times_seconds") or
+                                                 al["character_start_times_seconds"])
         return MediaResult(out, "audio/mpeg", Usage(self.name, operation, self.model, len(text), "characters",
                                                     costs.tts_cost(len(text), False),
                                                     int((time.monotonic() - started) * 1000)),
-                           provider=self.name, model=self.model)
+                           provider=self.name, model=self.model, metadata=meta)
 
 
 class ElevenLabsMusic(MusicProvider):

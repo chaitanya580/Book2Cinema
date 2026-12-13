@@ -125,6 +125,17 @@ export interface Movie {
   production_confirmed_at: string | null;
   created_at: string;
   updated_at: string;
+  production_kind?: ProductionKind;
+}
+
+export interface ProductionKind {
+  kind: "ai_completed" | "demo_completed" | "mixed_completed" | "partially_completed" | "failed" | "in_progress" | "draft";
+  label: string;
+  scenes_produced: number;
+  scenes_total: number;
+  story_ai?: boolean;
+  real_assets?: number;
+  demo_assets?: number;
 }
 
 export interface MovieListItem extends Movie {

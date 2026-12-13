@@ -18,6 +18,7 @@ from app.jobs import queue
 from app.jobs.handlers import current_run, latest_storyboard, production_scenes
 from app.providers.registry import get_providers
 from app.schemas.api import MoviePatch, ProductionConfirm, ScenePatch, StoryboardPatch
+from app.services.production_status import production_kind
 from app.services import costs, ledger
 from app.services.continuity import check_scene
 
@@ -92,6 +93,7 @@ def project_state(db: Session, m: Movie) -> dict:
         "steps": steps,
         "active_jobs": [ser.job(j) for j in _active_jobs(db, m)],
         "thumbnail_url": _thumbnail(db, m),
+        "production_kind": production_kind(db, m),
     }
 
 
@@ -113,6 +115,7 @@ def list_movies(status: str = Query("all", pattern="^(all|processing|completed|f
                                           "error_message": book.error_message, "is_demo": book.is_demo}
                                  if book else None,
                                  "active_job": ser.job(active) if active else None,
+                                 "production_kind": production_kind(db, m),
                                  "thumbnail_url": _thumbnail(db, m)}))
     return out
 
@@ -451,7 +454,7 @@ def production_status(movie_id: uuid.UUID, user: Profile = Depends(current_user)
         overall = 100
     usage = db.scalars(select(UsageRecord).where(UsageRecord.movie_id == m.id)).all()
     return {
-        "movie": ser.movie(m), "run": run, "overall_progress": round(overall),
+        "movie": ser.movie(m, {"production_kind": production_kind(db, m)}), "run": run, "overall_progress": round(overall),
         "root": ser.job(root) if root else None,
         "jobs": [{**ser.job(j), "scene_number": scenes[j.scene_id].scene_number if j.scene_id in scenes else None,
                   "scene_title": scenes[j.scene_id].title if j.scene_id in scenes else None} for j in children],
@@ -574,7 +577,7 @@ def theatre(movie_id: uuid.UUID, user: Profile = Depends(current_user), db: Sess
         d["simulated"] += int(x.is_simulated)
         d["providers"].add(x.provider)
     return {
-        "movie": ser.movie(m), "render": ser.render(r, m.title),
+        "movie": ser.movie(m, {"production_kind": production_kind(db, m)}), "render": ser.render(r, m.title),
         "book": {"title": book.title if book else None, "author": (a.data.get("author") if a else None)
                  or (book.author if book else None)},
         "genre": a.data.get("genre") if a else None, "logline": (sp.data.get("logline") if sp else None)

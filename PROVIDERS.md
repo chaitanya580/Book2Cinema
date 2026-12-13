@@ -33,6 +33,16 @@ Each provider reports `ok`, `failed` (with the reason) or `not set`.
 | Score | ElevenLabs Music (`/v1/music`, `force_instrumental`) | `ELEVENLABS_API_KEY` | FFmpeg-synthesised tones |
 | Sound effects | ElevenLabs Sound Effects (`/v1/sound-generation`) | `ELEVENLABS_API_KEY` | FFmpeg-synthesised ambience |
 
+## Production mode
+
+`PRODUCTION_MODE` decides what happens when a key is missing:
+
+| Value | Behaviour |
+|---|---|
+| `auto` (default) | Each stage uses its real provider when its key is set, otherwise its clearly labelled demo adapter. |
+| `ai` | All three keys are required. The API and the worker refuse to start without them, no demo adapter is ever built, and the non-AI text analyser is never used. Use this for a real deployment. |
+| `demo` | Demo adapters everywhere, even if keys are set. Free UI testing. |
+
 ### Claude (story)
 
 - **Request:** model `ANTHROPIC_MODEL` (default `claude-opus-5-5`), with adaptive thinking, `effort` set by `ANTHROPIC_EFFORT`, and structured outputs (`output_config.format` with a JSON schema generated from the Pydantic models). Responses are streamed.
@@ -44,13 +54,15 @@ Each provider reports `ok`, `failed` (with the reason) or `not set`.
 ### Replicate (images and video)
 
 - **Prediction flow:** `POST /v1/models/{owner}/{name}/predictions` with the `Prefer: wait=60` header. The worker then polls `urls.get` until the prediction finishes or `VIDEO_POLL_TIMEOUT_SECONDS` passes, and downloads the output.
+- **No paying twice on retry:** the moment a prediction is created, its id is saved on the job row (`result.replicate_predictions`, keyed by a hash of model + inputs) in its own transaction. If the job is retried (timeout, worker restart), it first looks that prediction up and keeps waiting for it; it only creates a new one if the old one failed or no longer exists.
 - **Error handling:** 429 and 5xx responses and timeouts are retryable. Other 4xx responses and safety rejections are permanent.
 - **Character consistency:**
-  - A character's approved primary portrait is the reference for every scene they appear in.
+  - A character's primary portrait is the reference for every scene they appear in, **only once the user has approved that look**. Characters without an approved look are described in the prompt only, and the frame records them under `references_unapproved`.
   - With one character in a scene, the frame model gets `input_image`.
   - With two or more, the multi-image model gets `input_image_1` and `input_image_2`, and the prompt names who is in each reference.
   - Kontext models accept at most two references. Any further characters are described only in the prompt, and the storyboard asset records that ("described only: …" in the UI).
   - The video model is conditioned on the approved storyboard frame (`start_image`), so the characters carry through to the clip.
+- **Posters and thumbnails:** with a real image provider, assembly generates title-free 2:3 key art from the logline, setting and tone, conditioned on the approved references of up to two main characters. The title is added by Book2Cinema (never by the model), and the 16:9 thumbnail is cut from the same art. Both are recorded with `source: "AI key art"`. With the demo image provider, the poster is a frame from the rendered movie.
 - **Switching video models:** set `VIDEO_PROVIDER` (`auto`, `replicate` or `demo`) and `REPLICATE_VIDEO_MODEL`.
   - Models listed in `VIDEO_MODEL_INPUTS` (`media.py`) use their own input mapping. `kwaivgi/kling-v2.1` is mapped to `start_image`, `duration` 5 or 10, `mode` and `negative_prompt`.
   - For any other model, set `REPLICATE_VIDEO_IMAGE_FIELD` and `REPLICATE_VIDEO_DURATIONS` to match that model's schema on replicate.com.
@@ -63,7 +75,7 @@ These request formats were checked against the official `elevenlabs-python` SDK 
 
 | Capability | Request |
 |---|---|
-| Speech | `POST /v1/text-to-speech/{voice_id}?output_format=mp3_44100_128` with `text`, `model_id` (`ELEVENLABS_MODEL`) and `voice_settings`. Lines over 5,000 characters are rejected before any call. |
+| Speech | `POST /v1/text-to-speech/{voice_id}/with-timestamps?output_format=mp3_44100_128` with `text`, `model_id` (`ELEVENLABS_MODEL`) and `voice_settings`. The JSON response carries `audio_base64` and `alignment` (`characters`, `character_start_times_seconds`, `character_end_times_seconds`); the per-word timings are stored on the voice asset and subtitle cues are cut where the words are actually spoken. Lines over 5,000 characters are rejected before any call. |
 | Music | `POST /v1/music` with `prompt`, `music_length_ms` (clamped to 3,000–600,000), `model_id` (`ELEVENLABS_MUSIC_MODEL`) and `force_instrumental: true`, so the score never has vocals over dialogue. |
 | Sound effects | `POST /v1/sound-generation` with `text`, `duration_seconds` (clamped to the API's 0.5–30 s) and `prompt_influence`. |
 | Voice list | `GET /v1/voices`, served to the UI by `GET /api/voices` and cached for 10 minutes. |
@@ -90,3 +102,23 @@ These request formats were checked against the official `elevenlabs-python` SDK 
   - credits held, refunded and consumed;
   - failed generations with their errors.
 - **Update `PRICING`** to your contracts. Actual provider invoices can differ.
+- **Reported vs estimated.** Claude returns the tokens it billed, so its cost is *reported* usage × list price. Replicate and ElevenLabs return no price per request, so their costs are *estimated* (units × list price). The admin usage table labels each row accordingly.
+- **Failed calls** are recorded too (cost 0, `success = false`), so the admin page's real-call success rate is computed from real calls only. While no real call has been made it says so instead of showing a rate.
+
+## Production kinds
+
+Every movie is classified from recorded facts (`app/services/production_status.py`), never from settings:
+
+| Kind | Meaning |
+|---|---|
+| `ai_completed` — AI production completed | Verified render; AI analysis and screenplay; no demo asset or demo call anywhere in the movie |
+| `mixed_completed` — Completed · partly AI | Verified render with both real AI output and demo placeholders |
+| `demo_completed` — Demo completed | Verified render made only from demo placeholders |
+| `partially_completed` | Production failed after some scenes were produced |
+| `failed` | Production failed before any scene was produced |
+
+The kind is shown on the dashboard, project header and theatre, and counted on the admin page.
+
+## First real run
+
+`backend/scripts/real_run.py` drives Upload → Analyse → Characters → Screenplay → Storyboard → Produce → Render → download and probe through the API. It refuses to start while any stage would use a demo provider, stops at the estimate unless `--yes` is given and the estimate is under `--max-cost-usd`, and exits 0 only when the result is `ai_completed` and the MP4 probes as H.264/AAC of the reported length. See DEPLOYMENT.md §4.

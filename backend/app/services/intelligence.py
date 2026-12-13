@@ -405,5 +405,10 @@ def _title_from(sentence: str) -> str:
 
 def get_intelligence() -> StoryIntelligence:
     from app.providers.registry import get_providers
+    from app.core.config import get_settings
     llm = get_providers().llm
-    return ClaudeIntelligence(llm) if llm else HeuristicIntelligence()
+    if llm:
+        return ClaudeIntelligence(llm)
+    if get_settings().production_mode == "ai":  # never reached: start-up refuses ai mode without a key
+        raise RuntimeError("PRODUCTION_MODE=ai: the heuristic analyser is not allowed")
+    return HeuristicIntelligence()

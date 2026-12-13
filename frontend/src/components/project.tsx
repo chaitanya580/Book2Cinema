@@ -68,7 +68,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
           <Link href="/dashboard" className="text-sm text-mute hover:text-paper">Movies</Link>
           <span className="text-line">/</span>
           <span className="font-display text-xl text-paper" data-testid="project-title">{data.title}</span>
-          <MovieStatusBadge status={data.status} />
+          <MovieStatusBadge status={data.status} kind={data.production_kind} />
         </div>
         <nav aria-label="Production pipeline" className="mt-5 overflow-x-auto">
           <ol className="flex min-w-max items-center gap-1 rounded-2xl border border-line bg-panel/70 p-1.5">

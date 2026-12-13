@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.services.production_status import production_kind
 from app.api import serializers as ser
 from app.api.deps import admin_user, current_user
 from app.core.config import get_settings
@@ -105,10 +106,11 @@ def overview(_: Profile = Depends(admin_user), db: Session = Depends(get_db)) ->
     def count(model, *where) -> int:  # noqa: ANN001
         return int(db.scalar(select(func.count()).select_from(model).where(*where)) or 0)
 
-    providers = db.execute(select(UsageRecord.provider, UsageRecord.operation, func.count(),
-                                  func.coalesce(func.sum(UsageRecord.cost_cents), 0),
-                                  func.avg(UsageRecord.latency_ms))
-                           .group_by(UsageRecord.provider, UsageRecord.operation)).all()
+    rows = db.execute(select(UsageRecord.provider, UsageRecord.operation, UsageRecord.is_simulated,
+                             UsageRecord.success, func.count(), func.coalesce(func.sum(UsageRecord.cost_cents), 0),
+                             func.avg(UsageRecord.latency_ms))
+                      .group_by(UsageRecord.provider, UsageRecord.operation, UsageRecord.is_simulated,
+                                UsageRecord.success)).all()
     storage_bytes = int(db.scalar(select(func.coalesce(func.sum(GeneratedAsset.size_bytes), 0))) or 0) + \
         int(db.scalar(select(func.coalesce(func.sum(Book.file_size), 0))) or 0)
     return {
@@ -117,14 +119,68 @@ def overview(_: Profile = Depends(admin_user), db: Session = Depends(get_db)) ->
         "active_jobs": count(GenerationJob, GenerationJob.status.in_(queue.ACTIVE)),
         "failed_jobs": count(GenerationJob, GenerationJob.status == queue.FAILED),
         "renders_verified": count(MovieRender, MovieRender.status == "verified"),
-        "estimated_cost_cents": int(db.scalar(select(func.coalesce(func.sum(UsageRecord.cost_cents), 0))) or 0),
+        "estimated_cost_cents": int(db.scalar(select(func.coalesce(func.sum(UsageRecord.cost_cents), 0))
+                                              .where(UsageRecord.is_simulated.is_(False))) or 0),
         "storage_bytes": storage_bytes,
         "open_copyright_reports": count(CopyrightReport, CopyrightReport.status.in_(("open", "reviewing"))),
-        "usage": [{"provider": p, "operation": o, "calls": int(n), "cost_cents": int(c),
-                   "avg_latency_ms": int(lat or 0)} for p, o, n, c, lat in providers],
+        "usage": _usage_rows(rows),
+        "real_call_success": _real_call_success(rows),
+        "movies_by_kind": _movies_by_kind(db),
         "provider_performance": _provider_performance(db),
         "providers": get_providers().status(),
     }
+
+
+# Claude returns the tokens it billed, so its cost is the reported usage × list price. Replicate and
+# ElevenLabs return no price per request: their costs are list price × units and labelled as estimates.
+COST_SOURCE = {"anthropic": "reported", "demo": "none"}
+
+
+def _usage_rows(rows) -> list[dict]:  # noqa: ANN001
+    agg: dict[tuple, dict] = {}
+    for p, o, sim, ok, n, c, lat in rows:
+        d = agg.setdefault((p, o), {"provider": p, "operation": o, "calls": 0, "real_calls": 0, "demo_calls": 0,
+                                    "failed_calls": 0, "cost_cents": 0, "avg_latency_ms": 0,
+                                    "cost_source": COST_SOURCE.get(p, "estimated"), "_lat": []})
+        d["calls"] += int(n)
+        if not ok:
+            d["failed_calls"] += int(n)
+        elif sim:
+            d["demo_calls"] += int(n)
+        else:
+            d["real_calls"] += int(n)
+            d["cost_cents"] += int(c)
+        if lat is not None and ok:
+            d["_lat"].append((float(lat), int(n)))
+    out = []
+    for d in agg.values():
+        w = sum(n for _, n in d["_lat"])
+        d["avg_latency_ms"] = int(sum(lat * n for lat, n in d["_lat"]) / w) if w else 0
+        del d["_lat"]
+        out.append(d)
+    return sorted(out, key=lambda d: (d["provider"], d["operation"]))
+
+
+def _real_call_success(rows) -> list[dict]:  # noqa: ANN001
+    """Per real provider: calls that succeeded vs failed. A rate is only given when real calls exist."""
+    agg: dict[str, dict] = {}
+    for p, _o, sim, ok, n, _c, _lat in rows:
+        if sim or p in ("demo", "unknown"):
+            continue
+        d = agg.setdefault(p, {"provider": p, "succeeded": 0, "failed": 0})
+        d["succeeded" if ok else "failed"] += int(n)
+    for d in agg.values():
+        total = d["succeeded"] + d["failed"]
+        d["success_rate"] = round(100 * d["succeeded"] / total, 1) if total else None
+    return sorted(agg.values(), key=lambda d: d["provider"])
+
+
+def _movies_by_kind(db: Session) -> dict:
+    out: dict[str, int] = {}
+    for m in db.scalars(select(Movie).where(Movie.status.in_(("completed", "failed")))).all():
+        k = production_kind(db, m)["kind"]
+        out[k] = out.get(k, 0) + 1
+    return out
 
 
 def _provider_performance(db: Session) -> list[dict]:

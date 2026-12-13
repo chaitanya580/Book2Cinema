@@ -1,6 +1,7 @@
 """Provider adapters against mocked HTTP (no network, no paid calls)."""
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -107,13 +108,23 @@ def test_elevenlabs_voice_and_sfx(tmp_path):
 
     def handler(req: httpx.Request) -> httpx.Response:
         seen.append((req.url.path, json.loads(req.content), req.headers["xi-api-key"]))
+        if req.url.path.endswith("/with-timestamps"):
+            assert req.url.params["output_format"] == "mp3_44100_128"
+            text = "Hello there"
+            starts = [i * 0.1 for i in range(len(text))]
+            return httpx.Response(200, json={
+                "audio_base64": base64.b64encode(b"ID3audio").decode(),
+                "alignment": {"characters": list(text), "character_start_times_seconds": starts,
+                              "character_end_times_seconds": [x + 0.1 for x in starts]}})
         return httpx.Response(200, content=b"ID3audio")
 
     c = ElevenLabsClient("el_key", 10, transport=httpx.MockTransport(handler))
     v = ElevenLabsVoice(c, "eleven_multilingual_v2", "narr")
     res = v.synthesize(text="Hello there", voice="abc123", out=tmp_path / "v.mp3")
-    assert seen[0][0] == "/v1/text-to-speech/abc123" and seen[0][1]["text"] == "Hello there"
+    assert seen[0][0] == "/v1/text-to-speech/abc123/with-timestamps" and seen[0][1]["text"] == "Hello there"
     assert seen[0][2] == "el_key" and res.usage.unit_type == "characters"
+    assert res.path.read_bytes() == b"ID3audio"
+    assert res.metadata["words"] == [["Hello", 0.0, 0.5], ["there", 0.6, 1.1]]
     ElevenLabsSFX(c).generate(prompt="clock ticking", seconds=99, out=tmp_path / "s.mp3")
     assert seen[1][0] == "/v1/sound-generation" and seen[1][1]["duration_seconds"] == 30.0  # API maximum
     with pytest.raises(PermanentProviderError):

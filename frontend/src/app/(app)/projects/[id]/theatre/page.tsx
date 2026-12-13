@@ -2,6 +2,7 @@
 
 import { Captions, Download, FlaskConical, ShieldCheck } from "lucide-react";
 import { useProject } from "@/components/project";
+import { MovieStatusBadge } from "@/components/status";
 import { UsagePanel } from "@/components/usage-panel";
 import { Badge, Card, ErrorText, LinkButton, Notice, Skeleton } from "@/components/ui";
 import { bytes, duration, styleLabel, usd } from "@/lib/format";
@@ -67,6 +68,7 @@ export default function TheatrePage() {
       <div className="mx-auto grid max-w-6xl gap-8 px-5 pt-10 lg:grid-cols-[1fr_340px]">
         <div>
           <div className="flex flex-wrap items-center gap-2">
+            <MovieStatusBadge status={data.movie.status} kind={data.movie.production_kind} />
             {data.genre && <Badge tone="gold">{data.genre}</Badge>}
             <Badge>{styleLabel(s.visual_style)}</Badge>
             <Badge>{s.aspect_ratio}</Badge>

@@ -22,7 +22,12 @@ interface Overview {
   estimated_cost_cents: number;
   storage_bytes: number;
   open_copyright_reports: number;
-  usage: { provider: string; operation: string; calls: number; cost_cents: number; avg_latency_ms: number }[];
+  usage: {
+    provider: string; operation: string; calls: number; real_calls: number; demo_calls: number; failed_calls: number;
+    cost_cents: number; avg_latency_ms: number; cost_source: "reported" | "estimated" | "none";
+  }[];
+  real_call_success: { provider: string; succeeded: number; failed: number; success_rate: number | null }[];
+  movies_by_kind: Record<string, number>;
   provider_performance: { job_type: string; total: number; failed: number; completed: number; success_rate: number }[];
   providers: ProvidersStatus;
 }
@@ -92,7 +97,7 @@ function OverviewTab() {
         <Stat icon={AlertOctagon} label="Failed jobs" value={data.failed_jobs} tone={data.failed_jobs ? "bad" : undefined} />
         <Stat icon={Database} label="Books" value={data.books} />
         <Stat icon={HardDrive} label="Storage used" value={bytes(data.storage_bytes)} />
-        <Stat icon={Activity} label="Provider spend (est.)" value={credits(data.estimated_cost_cents)} />
+        <Stat icon={Activity} label="Real provider spend" value={credits(data.estimated_cost_cents)} />
         <Stat icon={AlertOctagon} label="Open copyright reports" value={data.open_copyright_reports} tone={data.open_copyright_reports ? "warn" : undefined} />
       </div>
       <div className="grid gap-6 lg:grid-cols-2">
@@ -113,7 +118,31 @@ function OverviewTab() {
           <ProviderCheckPanel />
         </Card>
         <Card className="p-6">
-          <h3 className="font-display text-lg text-paper">Job success rate</h3>
+          <div data-testid="real-call-success">
+            <h3 className="font-display text-lg text-paper">Real provider calls</h3>
+            {data.real_call_success.length === 0 ? (
+              <p className="mt-3 text-sm text-mute">No real provider calls yet — every call so far used a demo provider, so there is no real success rate to show.</p>
+            ) : (
+              <ul className="mt-3 space-y-2.5 text-sm">
+                {data.real_call_success.map((p) => (
+                  <li key={p.provider}>
+                    <div className="flex justify-between"><span className="text-soft">{p.provider}</span><span className="text-paper">{p.success_rate === null ? "—" : `${p.success_rate}%`}</span></div>
+                    <p className="text-xs text-mute">{p.succeeded} succeeded · {p.failed} failed</p>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <h3 className="mt-6 font-display text-lg text-paper">Finished movies</h3>
+            <ul className="mt-3 space-y-1.5 text-sm">
+              {Object.keys(KIND_LABEL).map((k) => (
+                <li key={k} className="flex justify-between"><span className="text-soft">{KIND_LABEL[k]}</span><span className="text-paper">{data.movies_by_kind[k] ?? 0}</span></li>
+              ))}
+            </ul>
+          </div>
+        </Card>
+        <Card className="p-6">
+          <h3 className="font-display text-lg text-paper">Pipeline step success rate</h3>
+          <p className="mt-1 text-xs text-mute">All jobs, real and demo.</p>
           {data.provider_performance.length === 0 ? (
             <p className="mt-3 text-sm text-mute">No jobs yet.</p>
           ) : (
@@ -132,16 +161,23 @@ function OverviewTab() {
         <table className="w-full text-sm">
           <thead className="text-left text-[11px] uppercase tracking-wider text-mute">
             <tr className="border-b border-line">
-              <th className="px-6 py-3">Provider</th><th className="px-3 py-3">Operation</th><th className="px-3 py-3 text-right">Calls</th><th className="px-3 py-3 text-right">Avg latency</th><th className="px-6 py-3 text-right">Cost</th>
+              <th className="px-6 py-3">Provider</th><th className="px-3 py-3">Operation</th><th className="px-3 py-3 text-right">Real</th><th className="px-3 py-3 text-right">Demo</th><th className="px-3 py-3 text-right">Failed</th><th className="px-3 py-3 text-right">Avg latency</th><th className="px-6 py-3 text-right">Cost (real calls)</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-line/60">
-            {data.usage.length === 0 && <tr><td colSpan={5} className="px-6 py-4 text-mute">No provider usage recorded yet.</td></tr>}
+            {data.usage.length === 0 && <tr><td colSpan={7} className="px-6 py-4 text-mute">No provider usage recorded yet.</td></tr>}
             {data.usage.map((u) => (
               <tr key={u.provider + u.operation}>
                 <td className="px-6 py-2.5 text-paper">{u.provider}</td><td className="px-3 py-2.5 text-soft">{u.operation}</td>
-                <td className="px-3 py-2.5 text-right">{u.calls}</td><td className="px-3 py-2.5 text-right text-mute">{u.avg_latency_ms} ms</td>
-                <td className="px-6 py-2.5 text-right">{credits(u.cost_cents)}</td>
+                <td className="px-3 py-2.5 text-right">{u.real_calls}</td><td className="px-3 py-2.5 text-right text-mute">{u.demo_calls}</td>
+                <td className={`px-3 py-2.5 text-right ${u.failed_calls ? "text-bad" : "text-mute"}`}>{u.failed_calls}</td>
+                <td className="px-3 py-2.5 text-right text-mute">{u.avg_latency_ms} ms</td>
+                <td className="px-6 py-2.5 text-right">
+                  {u.real_calls ? credits(u.cost_cents) : "—"}
+                  {u.real_calls > 0 && u.cost_source !== "none" && (
+                    <span className="ml-1.5 text-[10px] uppercase tracking-wider text-mute">{u.cost_source === "reported" ? "reported" : "estimated"}</span>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -150,6 +186,14 @@ function OverviewTab() {
     </div>
   );
 }
+
+const KIND_LABEL: Record<string, string> = {
+  ai_completed: "AI production completed",
+  mixed_completed: "Completed (partly AI)",
+  demo_completed: "Demo completed",
+  partially_completed: "Partially completed",
+  failed: "Failed",
+};
 
 function JobsTab() {
   const [status, setStatus] = useState("");

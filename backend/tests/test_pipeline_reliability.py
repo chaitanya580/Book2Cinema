@@ -30,7 +30,9 @@ class FlakyPaidVideo(DemoVideo):
     def generate(self, **kw) -> MediaResult:
         self.calls += 1
         if self.calls <= self.fail_times:
-            raise TransientProviderError("simulated 503 from provider")
+            err = TransientProviderError("simulated 503 from provider")
+            err.provider = "fakepaid"  # real adapters always name themselves (see classify_http_error)
+            raise err
         res = super().generate(**kw)
         secs = 5 if kw["duration_sec"] <= 5.5 else 10
         res.usage = Usage("fakepaid", "video_clip", "fake", secs, "seconds", secs * 6)
@@ -115,9 +117,16 @@ def test_transient_failure_retries_without_double_billing(client, paid_video):
     assert prog["movie"]["status"] == "completed"
     assert any(j["retry_count"] >= 1 for j in prog["jobs"])  # the 503 was retried
     with SessionLocal() as db:
+        mid = uuid.UUID(movie_id)
         clips = db.scalar(select(func.count()).select_from(GeneratedAsset).where(
-            GeneratedAsset.asset_type == "video_clip", GeneratedAsset.provider == "fakepaid"))
-        billed = db.scalars(select(UsageRecord).where(UsageRecord.provider == "fakepaid")).all()
+            GeneratedAsset.movie_id == mid, GeneratedAsset.asset_type == "video_clip",
+            GeneratedAsset.provider == "fakepaid"))
+        billed = db.scalars(select(UsageRecord).where(UsageRecord.movie_id == mid, UsageRecord.provider == "fakepaid",
+                                                      UsageRecord.success.is_(True))).all()
+        # the transient 503 is recorded as a failed call, at zero cost
+        failed = db.scalars(select(UsageRecord).where(UsageRecord.movie_id == mid, UsageRecord.provider == "fakepaid",
+                                                      UsageRecord.success.is_(False))).all()
+        assert failed and all(u.cost_cents == 0 for u in failed)
         keys = [u.idempotency_key for u in billed]
         assert len(keys) == len(set(keys)) == clips  # one usage record per clip, never duplicated
         actual = sum(u.cost_cents for u in billed)
@@ -245,8 +254,13 @@ def test_corrupt_provider_output_is_never_marked_produced(client, paid_video, mo
         mid = uuid.UUID(movie_id)
         assert db.scalar(select(func.count()).select_from(GeneratedAsset).where(
             GeneratedAsset.movie_id == mid, GeneratedAsset.asset_type == "video_clip")) == 0
+        # no successful (billable) usage is recorded for an output that failed verification...
         assert db.scalar(select(func.count()).select_from(UsageRecord).where(
-            UsageRecord.movie_id == mid, UsageRecord.provider == "fakepaid")) == 0
+            UsageRecord.movie_id == mid, UsageRecord.provider == "fakepaid", UsageRecord.success.is_(True))) == 0
+        # ...but every failed attempt is recorded, at zero cost, against the provider that produced it
+        failed = db.scalars(select(UsageRecord).where(UsageRecord.movie_id == mid,
+                                                      UsageRecord.success.is_(False))).all()
+        assert failed and all(r.provider == "fakepaid" and r.cost_cents == 0 for r in failed)
     sp = client.get(f"/api/movies/{movie_id}/screenplay", headers=h).json()["screenplay"]
     assert all(s["status"] != "produced" for s in sp["scenes"])
     usage = client.get(f"/api/movies/{movie_id}/usage", headers=h).json()
@@ -263,7 +277,7 @@ def test_usage_breakdown_after_paid_production(client, paid_video):
     run_jobs()
     u = client.get(f"/api/movies/{movie_id}/usage", headers=h).json()
     assert u["scenes"]["produced"] == u["scenes"]["total"] == 8
-    video = next(x for x in u["api_usage"] if x["provider"] == "fakepaid")
+    video = next(x for x in u["api_usage"] if x["provider"] == "fakepaid" and x["operation"] == "video_clip")
     assert video["calls"] >= 8 and video["cost_cents"] > 0 and video["simulated_calls"] == 0
     assert u["cost"]["actual_cents"] == u["credits"]["consumed"] > 0
     clips = next(a for a in u["assets"] if a["asset_type"] == "video_clip")

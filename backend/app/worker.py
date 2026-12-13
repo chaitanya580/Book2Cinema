@@ -16,11 +16,25 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging, log
 from app.db.session import SessionLocal, init_db
 from app.jobs import queue
-from app.jobs.handlers import Defer, on_job_failed, run_job
-from app.providers.base import PermanentProviderError, TransientProviderError
+from app.jobs.handlers import Defer, JobFailed, on_job_failed, run_job
+from app.providers.base import PermanentProviderError, ProviderError, TransientProviderError, Usage
+from app.services import ledger
 from app.services.ffmpeg import FFmpegError
 
 logger = logging.getLogger("b2c.worker")
+
+
+def record_failed_call(db, job, err: ProviderError) -> None:  # noqa: ANN001
+    """A failed provider call is recorded (cost 0, success=false) so success rates come from real calls."""
+    try:
+        ledger.record_usage(db, user_id=job.user_id, movie_id=job.movie_id, job_id=job.id, success=False,
+                            usage=Usage(err.provider_name, job.job_type, None, 0, "calls", 0,
+                                        is_simulated=err.provider_name == "demo"),
+                            idempotency_key=f"fail:{job.id}:{job.retry_count}")
+        db.commit()
+    except Exception:  # noqa: BLE001 — bookkeeping must never mask the job failure itself
+        db.rollback()
+        logger.exception("could not record failed provider call")
 
 
 def process_one(worker_id: str) -> bool:
@@ -40,10 +54,13 @@ def process_one(worker_id: str) -> bool:
             queue.defer(db, job, d.seconds, d.message)
         except TransientProviderError as e:
             db.rollback()
+            record_failed_call(db, job, e)
             if not queue.retry_or_fail(db, job, str(e)):
                 on_job_failed(db, job)
         except (PermanentProviderError, FFmpegError) as e:
             db.rollback()
+            if isinstance(e, PermanentProviderError) and not isinstance(e, JobFailed):
+                record_failed_call(db, job, e)
             queue.fail(db, job, str(e))
             on_job_failed(db, job)
         except Exception as e:  # noqa: BLE001 — unexpected bug: fail visibly, never loop forever
@@ -94,6 +111,9 @@ def start_background_worker() -> Worker:
 def main() -> None:
     s = get_settings()
     configure_logging(s.log_level)
+    problems = s.validate_production()
+    if problems:
+        raise SystemExit("Invalid configuration: " + "; ".join(problems))
     init_db()
     w = Worker()
     signal.signal(signal.SIGTERM, lambda *_: w.stop.set())

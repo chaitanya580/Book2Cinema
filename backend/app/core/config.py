@@ -40,7 +40,11 @@ class Settings(BaseSettings):
     signed_url_ttl_seconds: int = 3600
     work_dir: Path = BACKEND_DIR / "data" / "work"
 
-    # AI providers (all optional: missing keys => clearly-labelled demo providers)
+    # "auto": each stage uses its real provider when its key is set, otherwise the labelled demo adapter.
+    # "ai": every key is required; no demo adapter and no heuristic analysis is ever used (start-up fails
+    #       if a key is missing). "demo": demo adapters everywhere, even if keys are set (free UI testing).
+    production_mode: Literal["auto", "ai", "demo"] = "auto"
+    # AI providers (all optional in "auto" mode: missing keys => clearly-labelled demo providers)
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-opus-5-5"
     anthropic_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
@@ -105,6 +109,14 @@ class Settings(BaseSettings):
 
     def validate_production(self) -> list[str]:
         problems = []
+        if self.production_mode == "ai":
+            for var, val in (("ANTHROPIC_API_KEY", self.anthropic_api_key),
+                             ("REPLICATE_API_TOKEN", self.replicate_api_token),
+                             ("ELEVENLABS_API_KEY", self.elevenlabs_api_key)):
+                if not val:
+                    problems.append(f"PRODUCTION_MODE=ai requires {var}")
+            if self.video_provider == "demo":
+                problems.append("PRODUCTION_MODE=ai cannot use VIDEO_PROVIDER=demo")
         if self.app_env == "production":
             if self.app_secret.startswith("dev-"):
                 problems.append("APP_SECRET must be set to a strong random value in production")

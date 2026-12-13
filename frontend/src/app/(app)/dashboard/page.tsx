@@ -107,7 +107,7 @@ export default function DashboardPage() {
                     </div>
                   )}
                   <div className="absolute left-3 top-3 flex gap-1.5">
-                    <MovieStatusBadge status={m.status} />
+                    <MovieStatusBadge status={m.status} kind={m.production_kind} />
                     {m.book?.is_demo && <span className="rounded-full bg-black/60 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-soft">Sample story</span>}
                   </div>
                 </div>

@@ -20,6 +20,17 @@ T = TypeVar("T")
 class ProviderError(Exception):
     provider = "unknown"
 
+    @property
+    def provider_name(self) -> str:
+        """The provider that failed: set explicitly by HTTP errors, otherwise read from the message prefix."""
+        if self.provider != "unknown":
+            return self.provider
+        msg = str(self).lower()
+        for prefix, name in (("claude", "anthropic"), ("replicate", "replicate"), ("elevenlabs", "elevenlabs")):
+            if msg.startswith(prefix):
+                return name
+        return "unknown"
+
 
 class TransientProviderError(ProviderError):
     """Retryable: timeouts, rate limits, 5xx, provider queue hiccups."""

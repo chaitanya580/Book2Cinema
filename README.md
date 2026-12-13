@@ -73,6 +73,7 @@ For production, run the worker as its own process (`python -m app.worker`) with 
 | [DEPLOYMENT.md](DEPLOYMENT.md) | Supabase, Render (API and worker), Netlify or Vercel |
 | [TESTING.md](TESTING.md) | Test suites and how to run them |
 | [PHASE_2_AUDIT.md](PHASE_2_AUDIT.md) | What is functional, partial, demo or missing, and why |
+| [PHASE_3_PLAN.md](PHASE_3_PLAN.md) | Phase 3 integration plan and its status |
 | [PROVIDERS.md](PROVIDERS.md) | Each AI integration, its request format, and how to verify keys |
 | [.env.example](.env.example) · [frontend/.env.example](frontend/.env.example) | Configuration |
 
@@ -89,31 +90,33 @@ netlify.toml        Netlify build for the frontend
 
 ## Status
 
-Phase 2 verified on 13 December 2026 (see PHASE_2_AUDIT.md and PROVIDERS.md). Every stage works end to end. Stages without API keys run in clearly labelled demo mode.
+**Phase 3 (real AI integration) — code complete, not yet run against the real providers.** No Anthropic,
+Replicate or ElevenLabs keys were available in the build environment, so every result below comes from
+demo providers, fakes that report themselves as real, and mocked HTTP. Full AI functionality is **not
+claimed** until `backend/scripts/real_run.py` has passed with real keys (see PHASE_3_PLAN.md).
 
-| Check | Result |
+| Check | Result (13 December 2026) |
 |---|---|
-| Backend test suite (SQLite) | 46 passed, 1 skipped (the Postgres-only queue test) |
-| Backend on PostgreSQL 16 | Passed in Phase 1; not re-run for Phase 2 (no schema changes) |
-| Frontend | `tsc`, ESLint and `next build` clean; 19 Vitest tests pass |
-| Browser journey: demo project (`npm run test:e2e`) | Passed: full pipeline → verified 3:20 1280×720 MP4 → cross-user isolation |
-| Browser journey: unseen public-domain story (`npm run test:e2e:story`) | Passed: *Robert of Sicily* PDF → title and author from the page → analysis from the text → voice choices → labelled demo frames with character references → Usage panel → verified 4:02 MP4 (240 s requested) → sign out and in, all data still there |
+| Backend test suite (SQLite) | 54 passed, 1 skipped (the Postgres-only queue test) |
+| Phase 3 tests (`tests/test_phase3.py`) | AI-only mode refuses missing keys and never builds demo adapters; demo mode ignores keys; Replicate retry resumes the paid prediction (no second POST); prediction ids persist on the job row; ElevenLabs alignment → word cues; FFmpeg render with word-timed subtitles; paid flow with fake real image + video → approved references only, AI key-art poster 800×1200 and thumbnail 640×360, "mixed" kind, admin real/demo/failed split and real-call success rate; kind flips to `ai_completed` / `demo_completed` / `partially_completed` / `failed` from the recorded facts |
+| Frontend | `tsc`, ESLint and `next build` clean; 20 Vitest tests pass |
+| Browser journey: demo project (`npm run test:e2e`) | Passed: verified 3:20 1280×720 MP4, cross-user isolation |
+| Browser journey: unseen public-domain story (`npm run test:e2e:story`) | Passed: *Robert of Sicily* → verified 4:02 MP4 → data persists after sign-out/in; dashboard shows "Demo completed" |
+| `scripts/real_run.py` | Without keys: refuses to start. With `--allow-demo`: Upload → Analyse → Characters → Screenplay → Storyboard → Produce → Render → download, 67 s H.264/AAC MP4, reported "Demo completed", exit 5 (not an AI production) |
 | Provider check (`scripts/check_providers.py`) | Runs; reports all three providers "not set" here |
 
 **Not verified here:**
-- Real provider calls. No Anthropic, Replicate or ElevenLabs keys were available. The adapters are covered by mocked-HTTP tests, and every stage falls back to labelled demo providers. The ElevenLabs request formats were checked against the official SDK source; the Replicate model input names could not be re-checked from this environment (see PROVIDERS.md).
-- Supabase Auth and Storage against a real project. The adapters are implemented and unit-tested; RLS was tested on local Postgres via the shim.
-- The Docker image build. No Docker daemon was available.
-- Deployment to Render or Netlify. Configuration is included but nothing was deployed.
+- Any real provider call (Claude, Replicate, ElevenLabs). The ElevenLabs request and response formats, including `/with-timestamps`, were checked against the official SDK source; the Replicate model input names could not be checked from this environment (see PROVIDERS.md).
+- Supabase Auth and Storage against a real project, the Docker image build, and deployment.
 
 **Known limitations:**
 - Payments are not integrated; admins grant credits.
+- Replicate and ElevenLabs costs are estimates from list prices (their APIs return no per-request price); Claude costs come from the tokens it reports.
 - Local auth mode has no mailer; reset links are shown only outside production.
 - The rate limiter is per process.
-- Real video cost depends on provider list prices in `backend/app/services/costs.py`.
 
 **To go live you need:**
-- `ANTHROPIC_API_KEY`, `REPLICATE_API_TOKEN` and `ELEVENLABS_API_KEY`.
+- `ANTHROPIC_API_KEY`, `REPLICATE_API_TOKEN` and `ELEVENLABS_API_KEY` (set `PRODUCTION_MODE=ai` so a missing key stops start-up instead of falling back to demo).
 - A Supabase project (URL, anon key, service-role key, database URL, plus the JWT secret if it is a legacy HS256 project).
 - Render and Netlify (or Vercel) accounts.
 

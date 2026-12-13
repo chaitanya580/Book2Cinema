@@ -39,7 +39,8 @@ class Providers:
         }
         for k, v in stages.items():
             v["requires"] = missing[k] if v["simulated"] else None
-        return {"demo_mode": self.any_simulated, "stages": stages}
+        return {"demo_mode": self.any_simulated, "production_mode": get_settings().production_mode,
+                "stages": stages}
 
 
 def _video(s, rep: ReplicateClient | None) -> VideoProvider:  # noqa: ANN001
@@ -59,6 +60,13 @@ def _video(s, rep: ReplicateClient | None) -> VideoProvider:  # noqa: ANN001
 @lru_cache
 def get_providers() -> Providers:
     s = get_settings()
+    if s.production_mode == "ai":
+        missing = [p for p in s.validate_production() if p.startswith("PRODUCTION_MODE=ai")]
+        if missing:
+            raise RuntimeError("; ".join(missing))
+    if s.production_mode == "demo":
+        return Providers(llm=None, image=DemoImage(), video=DemoVideo(), voice=DemoVoice(), music=DemoMusic(),
+                         sfx=DemoSFX())
     rep = ReplicateClient(s.replicate_api_token, s.provider_timeout_seconds, s.video_poll_timeout_seconds) \
         if s.replicate_api_token else None
     el = ElevenLabsClient(s.elevenlabs_api_key, s.provider_timeout_seconds) if s.elevenlabs_api_key else None
