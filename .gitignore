@@ -1,0 +1,21 @@
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+backend/data/
+*.egg-info/
+# node
+node_modules/
+.next/
+out/
+coverage/
+playwright-report/
+test-results/
+# env
+.env
+.env.local
+.env.*.local
+# misc
+.DS_Store
+*.log
