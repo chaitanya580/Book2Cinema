@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass
 
 from app.providers.base import Usage
 from app.providers.llm import LLMProvider
+from app.services import storytext as st
 from app.schemas.story import (ChapterAnalysis, ChapterCharacter, ChapterEvent, ChapterSummary, CharacterProfile,
                                ContinuityReview, DialogueLine, Location, Relationship, SceneScript, ScenePlan,
                                ScenePlanItem, ScriptDialogue, Shot, StoryAnalysisData, StoryboardData,
@@ -156,149 +157,99 @@ class ClaudeIntelligence(StoryIntelligence):
 
 
 # =========================================================================== Heuristic (non-AI)
-PERSON_NOUNS = {
-    "shoemaker", "wife", "husband", "king", "queen", "prince", "princess", "elf", "elves", "witch", "wolf", "girl",
-    "boy", "man", "woman", "mother", "father", "giant", "fairy", "fairies", "customer", "soldier", "farmer",
-    "fisherman", "miller", "tailor", "merchant", "knight", "dragon", "stepmother", "sister", "brother", "child",
-    "children", "servant", "maid", "hunter", "baker", "captain", "doctor", "teacher", "grandmother", "grandfather",
-    "old man", "old woman", "stranger", "traveler", "traveller", "monk", "priest", "duke", "lord", "lady", "bear",
-    "fox", "cat", "dog", "mouse", "rabbit", "hen", "jackal", "tiger", "lion", "dwarf", "dwarfs", "dwarves", "goblin",
-    "troll", "ogre", "wizard", "mermaid", "shepherd",
-}
-PLACE_NOUNS = {
-    "house", "room", "forest", "wood", "woods", "village", "town", "city", "castle", "palace", "shop", "workshop",
-    "kitchen", "garden", "field", "river", "sea", "mountain", "cottage", "hut", "church", "market", "street",
-    "road", "bridge", "cave", "tower", "school", "farm", "barn", "inn", "tavern", "ship", "island", "valley",
-    "hill", "bedroom", "hall", "lake", "meadow",
-}
-STOP = {"The", "A", "An", "And", "But", "Then", "When", "There", "They", "He", "She", "It", "We", "I", "You", "His",
-        "Her", "Their", "Our", "My", "Your", "Once", "One", "So", "As", "At", "In", "On", "Of", "To", "For", "If",
-        "No", "Yes", "Oh", "This", "That", "These", "Those", "What", "Who", "How", "Why", "Where", "Mr", "Mrs",
-        "Miss", "Chapter", "Part", "Christmas", "God", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
-        "Friday", "Saturday", "Bright", "Happily", "Just", "Promptly", "Each", "Every", "Tap", "Now", "After",
-        "Before", "All", "Some", "Not", "With", "From", "By", "Up", "Down", "Out", "Over", "Under", "Yet", "Still"}
-SAID = r"(?:said|says|cried|asked|replied|answered|whispered|shouted|called|exclaimed|thought)"
-QUOTE_RE = re.compile(r"[\"“]([^\"”]{2,400})[\"”]")
-SENT_RE = re.compile(r"(?<=[.!?])[\"”’]?\s+(?=[\"“A-Z])")
-
-
-def sentences(text: str) -> list[str]:
-    return [s.strip() for s in SENT_RE.split(re.sub(r"\s+", " ", text)) if len(s.strip()) > 2]
-
-
-def _canonical(noun: str) -> str:
-    return {"elves": "Elves", "fairies": "Fairies", "children": "Children", "dwarfs": "Dwarfs",
-            "dwarves": "Dwarves"}.get(noun, "The " + noun.title())
+QUOTE_RE, SAID, sentences = st.QUOTE_RE, st.SAID, st.sentences
 
 
 def find_characters(text: str) -> Counter[str]:
-    counts: Counter[str] = Counter()
-    for s in sentences(text):
-        words = re.findall(r"[A-Za-z’']+", s)
-        for i, w in enumerate(words):
-            if i > 0 and w[:1].isupper() and w not in STOP and len(w) > 2 and not w.isupper():
-                counts[w] += 1
-    proper = Counter({k: v for k, v in counts.items() if v >= 2})
-    low = text.lower()
-    for noun in PERSON_NOUNS:
-        n = len(re.findall(rf"\b(?:the|his|her|their|a|an|two|little|old|tiny)\s+(?:\w+\s+)?{noun}\b", low))
-        if n >= 2:
-            proper[_canonical(noun)] += n
-    # "his wife" → The Wife; collapse singular/plural duplicates
-    if "Elves" in proper and "The Elf" in proper:
-        proper["Elves"] += proper.pop("The Elf")
-    return proper
+    """Character names with mention counts (aliases merged). Kept for callers that only need names."""
+    return Counter({m.name: m.mentions for m in st.find_cast(text)})
 
 
 def find_locations(text: str) -> Counter[str]:
-    c: Counter[str] = Counter()
-    for m in re.finditer(r"\b(?:in|into|at|to|from|through|on|under|behind)\s+(?:the|a|his|her|their)\s+"
-                         r"(?:[a-z]+\s+)?([a-z]+)\b", text.lower()):
-        if m.group(1) in PLACE_NOUNS:
-            c[m.group(1).title()] += 1
-    return c
+    return st.find_locations(text)
 
 
-def attributed_dialogue(text: str, names: list[str]) -> list[DialogueLine]:
+def attributed_dialogue(text: str, names: list[str], cast: list[st.CastMember] | None = None) -> list[DialogueLine]:
+    """Quoted lines with the nearest attributed speaker ("said the king", "Robert cried")."""
     out = []
-    low_names = {n.lower().replace("the ", ""): n for n in names}
-    for m in QUOTE_RE.finditer(text):
-        line = m.group(1).strip()
-        window = text[max(0, m.start() - 120): m.end() + 120].lower()
+    pats = [(m.name, m.pattern()) for m in (cast or [])] or \
+        [(n, re.compile(rf"\b{re.escape(n.lower().replace('the ', ''))}\b", re.IGNORECASE)) for n in names]
+    for q in QUOTE_RE.finditer(text):
+        line = q.group(1).strip()
+        after = text[q.end(): q.end() + 80]
+        before = text[max(0, q.start() - 80): q.start()]
         speaker = "Narrator"
-        for key, name in low_names.items():
-            if re.search(rf"{SAID}\s+(?:the\s+|her\s+|his\s+)?{re.escape(key)}|{re.escape(key)}\s+{SAID}", window):
-                speaker = name
+        for window in (after, before):
+            m = re.search(rf"{SAID}\s+(.{{0,40}})|(.{{0,40}}?)\s+{SAID}", window, re.IGNORECASE)
+            if not m:
+                continue
+            frag = m.group(1) or m.group(2) or ""
+            hit = next((n for n, p in pats if p.search(frag)), None)
+            if hit:
+                speaker = hit
                 break
-        else:
-            pron = re.search(rf"{SAID}\s+(?:her|his)\s+(\w+)", window)
-            if pron and pron.group(1) in low_names:
-                speaker = low_names[pron.group(1)]
         out.append(DialogueLine(character=speaker, line=line))
     return out
 
 
-def _summary(text: str, n: int = 3) -> str:
-    ss = sentences(text)
-    if len(ss) <= n:
-        return " ".join(ss)
-    return " ".join([ss[0], ss[len(ss) // 2], ss[-1]][:n])
+def _summary(text: str, n: int = 3, names: list[str] | None = None) -> str:
+    return " ".join(st.salient(text, names or [], n))
 
 
 class HeuristicIntelligence(StoryIntelligence):
+    """Non-AI fallback. Every field is derived from the uploaded text (see app.services.storytext); fields the
+    text does not support say so instead of being invented."""
     is_ai = False
     label = "Heuristic text analysis (non-AI demo mode)"
 
+    def __init__(self) -> None:
+        self._passages: dict[int, str] = {}  # scene number → the exact paragraphs that scene adapts
+        self._cast: list[st.CastMember] = []  # whole-book cast (aliases), for speaker attribution
+
     def analyze_chapter(self, chapter_title, text, prior_summary):
-        chars = find_characters(text)
-        names = [n for n, _ in chars.most_common(8)]
+        cast = st.find_cast(text, limit=8)
+        names = [m.name for m in cast]
         ss = sentences(text)
+        key = st.salient(text, names, 10)
         events = []
-        step = max(1, len(ss) // 8)
-        for i in range(0, len(ss), step):
-            s = ss[i]
-            present = [n for n in names if n.lower().replace("the ", "") in s.lower()]
-            imp = 5 if i == 0 or i >= len(ss) - step else (4 if present else 3)
-            events.append(ChapterEvent(description=s[:300], importance=imp, characters=present))
-        ctx: dict[str, str] = {}
-        for n in names:
-            key = n.lower().replace("the ", "")
-            ctx[n] = next((s for s in ss if key in s.lower()), "")[:240]
+        for s in key:
+            present = [m.name for m in cast if m.pattern().search(s)]
+            events.append(ChapterEvent(description=s[:300], importance=5 if s in key[:1] or s in key[-1:] else
+                                       (4 if present else 3), characters=present))
+        ctx = {m.name: st.describe(m, ss, cast) for m in cast}
         return StepResult(ChapterAnalysis(
-            summary=_summary(text, 3),
-            characters=[ChapterCharacter(name=n, description=ctx[n], appearance_details="") for n in names],
+            summary=_summary(text, 3, names),
+            characters=[ChapterCharacter(name=n, description=ctx[n]["first_mention"],
+                                         appearance_details=ctx[n]["physical_appearance"]) for n in names],
             locations=[loc for loc, _ in find_locations(text).most_common(5)],
-            events=events[:10],
-            notable_dialogue=attributed_dialogue(text, names)[:8],
-            mood="warm" if re.search(r"\b(happy|joy|laugh|danced)\b", text.lower()) else "contemplative",
+            events=events,
+            notable_dialogue=attributed_dialogue(text, names, cast)[:8],
+            mood=st.genre_and_themes(text)[2],
         ), None)
 
     def synthesize(self, title_hint, author_hint, chapters, analyses):
         full = "\n\n".join(t for _, _, t in chapters)
-        chars = find_characters(full)
-        top = chars.most_common(10)
-        appearance: dict[str, str] = defaultdict(str)
-        descr: dict[str, str] = {}
-        for a in analyses:
-            for c in a.characters:
-                descr.setdefault(c.name, c.description)
+        ss = sentences(full)
+        cast = st.find_cast(full, limit=10)
         profiles = []
-        for rank, (name, _count) in enumerate(top):
+        for rank, m in enumerate(cast):
+            d = st.describe(m, ss, cast)
             imp = "main" if rank < 2 else ("supporting" if rank < 5 else "minor")
+            role = "protagonist" if rank == 0 else ("central character" if rank < 2 else "supporting role")
+            if d["role_words"]:
+                role += f" ({d['role_words']})"
             profiles.append(CharacterProfile(
-                name=name, importance=imp,
-                story_role="protagonist" if rank == 0 else ("central character" if rank < 2 else "supporting role"),
-                physical_appearance=appearance[name] or "Not described in the text — edit to define the look.",
-                age_appearance="Not stated", facial_features="Not stated", hairstyle="Not stated",
-                clothing="Not stated", body_type="Not stated",
-                personality=f"From the text: {descr.get(name, '')}"[:300],
-                voice_characteristics="Not stated", motivation="See plot summary",
+                name=m.name, importance=imp, story_role=role,
+                physical_appearance=d["physical_appearance"], age_appearance=d["age_appearance"],
+                facial_features=d["facial_features"], hairstyle=d["hairstyle"], clothing=d["clothing"],
+                body_type=d["body_type"],
+                personality=(f"From the text: {d['personality']}" if d["personality"] != "Not stated"
+                             else "Not stated")[:300],
+                voice_characteristics=d["voice_characteristics"],
+                motivation="Not determined without AI analysis — see the plot summary",
             ))
-        names = [p.name for p in profiles]
-        rels = []
-        if len(names) >= 2:
-            for b in names[1:4]:
-                rels.append(Relationship(character_a=names[0], character_b=b, relation="appear together in the story"))
+        rels = [Relationship(character_a=a, character_b=b, relation=r) for a, b, r in st.relationships(cast, ss, full)]
+        names = [m.name for m in cast]
         timeline = []
         order = 0
         for (idx, _t, _), a in zip(chapters, analyses, strict=True):
@@ -306,26 +257,30 @@ class HeuristicIntelligence(StoryIntelligence):
                 order += 1
                 timeline.append(TimelineEvent(order=order, chapter_index=idx, event=e.description,
                                               characters=e.characters, importance=e.importance))
-        all_ss = sentences(full)
         locs = find_locations(full).most_common(6)
+        genre, themes, tone = st.genre_and_themes(full)
+        n_summary = min(12, max(4, len(ss) // 25))
+        summary = _summary(full, n_summary, names)
+        first_line = next((s for s in st.salient(full, names, 1)), ss[0] if ss else "")
         return StepResult(StoryAnalysisData(
             title=title_hint or (chapters[0][1] if chapters else "Untitled"),
             author=author_hint or "Unknown",
-            genre="Fiction (genre not determined without AI analysis)",
-            logline=all_ss[0][:240] if all_ss else "",
-            plot_summary=" ".join(a.summary for a in analyses)[:2500],
+            genre=genre,
+            logline=first_line[:240],
+            plot_summary=summary[:2500],
             setting=", ".join(loc for loc, _ in locs) or "Not determined",
-            tone=analyses[0].mood if analyses else "neutral",
-            themes=[],
+            tone=tone,
+            themes=themes,
             chapter_summaries=[ChapterSummary(chapter_index=i, title=t, summary=a.summary)
                                for (i, t, _), a in zip(chapters, analyses, strict=True)],
             characters=profiles,
             relationships=rels,
-            locations=[Location(name=loc, description=f"Mentioned {n} times", visual_details="Not described")
+            locations=[Location(name=loc, description=f"Mentioned {n} times in the text",
+                                visual_details="Not described — edit to define the look")
                        for loc, n in locs],
             timeline=timeline,
             key_dialogue=[d for a in analyses for d in a.notable_dialogue][:12],
-            ending=all_ss[-1] if all_ss else "",
+            ending=st.ending(chapters[-1][2] if chapters else full),
         ), None)
 
     def plan_scenes(self, analysis, settings, chapters, n_min, n_max):
@@ -347,33 +302,63 @@ class HeuristicIntelligence(StoryIntelligence):
                 buf, cnt = [], 0
         if buf:
             groups.append(buf)
+        full = "\n\n".join(t for _, _, t in chapters)
+        cast = {m.name: m for m in st.find_cast(full)}
+        self._cast = list(cast.values())
         names = [c.name for c in analysis.characters]
         items = []
         for k, g in enumerate(groups):
             text = "\n\n".join(p for _, p in g)
-            present = [nm for nm in names if nm.lower().replace("the ", "") in text.lower()][:4]
+            present = [nm for nm in names if (cast[nm].pattern().search(text) if nm in cast else
+                                              nm.lower().replace("the ", "") in text.lower())][:4]
             locs = find_locations(text).most_common(1)
-            tod = "Night" if re.search(r"\b(night|midnight|dark|evening|bed|struck twelve|hid themselves)\b", text.lower()) else "Day"
-            first = sentences(text)[0] if sentences(text) else text[:80]
+            tod = "Night" if re.search(r"\b(night|midnight|dark|evening|moon|candle\w*|bed|asleep)\b",
+                                       text.lower()) else "Day"
+            top = st.salient(text, present, 1)
+            first = top[0] if top else (sentences(text) or [text[:80]])[0]
             words = len(text.split())
+            self._passages[k + 1] = text
             items.append(ScenePlanItem(
-                scene_number=k + 1, title=_title_from(first), summary=_summary(text, 2),
+                scene_number=k + 1, title=_title_from(first), summary=_summary(text, 2, present),
                 source_chapters=sorted({i for i, _ in g}), location=locs[0][0] if locs else analysis.setting[:60],
                 time_of_day=tod, characters=present,
                 target_duration_sec=max(8.0, min(45.0, runtime * words / max(1, total_words))),
                 covers_events=[],
             ))
         return StepResult(ScenePlan(logline=analysis.logline,
-                                    adaptation_notes="Heuristic scene split on paragraph boundaries (non-AI).",
+                                    adaptation_notes="Heuristic scene split on paragraph boundaries (non-AI). "
+                                                     "Scenes follow the book's order and keep its ending.",
                                     scenes=items), None)
 
     def write_scene(self, item, analysis, bible, source_text, previous, settings):
         names = [c["name"] for c in bible]
-        dialogue = attributed_dialogue(source_text, names)
-        narration_ss = [s for s in sentences(QUOTE_RE.sub("", source_text)) if len(s.split()) > 3]
-        narration = " ".join(narration_ss[:3])[:420]
-        lines = [ScriptDialogue(character=d.character, line=d.line, direction="")
-                 for d in dialogue if d.character != "Narrator"][:6]
+        source_text = self._passages.get(item.scene_number) or source_text  # this scene's own paragraphs
+        cast = [m for m in (self._cast or st.find_cast(source_text, limit=12)) if m.name in names]
+        # Spoken words must fit the scene (~2.4 words/second), or the scene runs long when it is assembled.
+        share = {"minimal": 0.5, "balanced": 0.8, "rich": 1.0}.get(settings.get("narration", "balanced"), 0.8)
+        budget = int(item.target_duration_sec * 2.4)
+        lines: list[ScriptDialogue] = []
+        used = 0
+        if settings.get("dialogue", "book") != "none":
+            for d in attributed_dialogue(source_text, names, cast):
+                n = len(d.line.split())
+                if d.character == "Narrator" or n > 30 or used + n > budget * 0.6 or len(lines) >= 4:
+                    continue
+                lines.append(ScriptDialogue(character=d.character, line=d.line, direction=""))
+                used += n
+        narration_ss: list[str] = []
+        room = int(budget * share) - used
+        for s in st.salient(QUOTE_RE.sub("", source_text), item.characters, 6):
+            n = len(s.split())
+            if n <= 3 or n > room:
+                continue
+            narration_ss.append(s)
+            room -= n
+        if not narration_ss and not lines:  # always keep the story moving: one short line, trimmed to fit
+            first = (st.salient(QUOTE_RE.sub("", source_text), item.characters, 1) or [item.summary])[0].split()
+            narration_ss = [" ".join(first[: max(8, budget)]).rstrip(",;:") + ("…" if len(first) > budget else "")]
+        order = {s: i for i, s in enumerate(sentences(QUOTE_RE.sub("", source_text)))}
+        narration = " ".join(sorted(narration_ss, key=lambda s: order.get(s, 0)))
         style = STYLE_LABELS.get(settings.get("visual_style", ""), "")
         return StepResult(SceneScript(
             title=item.title, location=item.location, time_of_day=item.time_of_day, characters=item.characters,
@@ -381,7 +366,7 @@ class HeuristicIntelligence(StoryIntelligence):
             camera_direction="Wide establishing shot, then medium shots following the action.",
             visual_description=f"{item.location}, {item.time_of_day.lower()}. {item.summary[:200]} ({style})",
             dialogue=lines, narration=narration if settings.get("narration") != "none" else "",
-            audio_instructions=_audio_cues(source_text), duration_sec=item.target_duration_sec,
+            audio_instructions=st.audio_cues(source_text), duration_sec=item.target_duration_sec,
         ), None)
 
     def storyboard(self, scene, bible, settings):
@@ -395,36 +380,27 @@ class HeuristicIntelligence(StoryIntelligence):
             Shot(shot_number=3, description="Reaction / detail", camera_angle="slightly low", framing="close-up",
                  camera_movement="static", characters=chars[:1], duration_sec=round(d * 0.25, 1)),
         ]
-        looks = "; ".join(f"{c['name']}: {c.get('physical_appearance', '')}" for c in bible if c["name"] in chars)
+        looks = "; ".join(f"{c['name']}: {c.get('physical_appearance', '')}, wearing {c.get('clothing', '')}"
+                          for c in bible if c["name"] in chars and "Not described" not in
+                          c.get("physical_appearance", "Not described"))
+        night = "night" in scene["time_of_day"].lower()
         return StepResult(StoryboardData(
             composition="Rule of thirds, characters framed against the setting",
-            lighting="Candle-lit warm practicals" if "night" in scene["time_of_day"].lower() else "Soft daylight",
-            color_palette="warm ambers and deep blues",
+            lighting="Low-key night lighting with warm practical sources" if night else "Soft natural daylight",
+            color_palette="deep blues with warm highlights" if night else "natural daylight tones",
             key_frame_prompt=f"{scene['location']}, {scene['time_of_day']}. {scene['description'][:200]} "
-                             f"Characters: {looks}. Style: {STYLE_LABELS.get(settings.get('visual_style', ''), '')}",
+                             f"Characters: {looks or ', '.join(chars)}. "
+                             f"Style: {STYLE_LABELS.get(settings.get('visual_style', ''), '')}",
             shots=shots), None)
 
     def review(self, scene, source_text, bible, settings):
+        # Without a model only the deterministic continuity rules (app.services.continuity) apply.
         return StepResult(ContinuityReview(status="ok", issues=[]), None)
 
 
 def _title_from(sentence: str) -> str:
     words = re.sub(r"[\"“”]", "", sentence).split()
     return " ".join(words[:6]).rstrip(",.;:") + ("…" if len(words) > 6 else "")
-
-
-def _audio_cues(text: str) -> str:
-    t = text.lower()
-    cues = []
-    if "clock" in t or "midnight" in t:
-        cues.append("clock ticking, chime at midnight")
-    if any(w in t for w in ("hammer", "tap", "stitch")):
-        cues.append("tiny hammers tapping, thread pulling")
-    if any(w in t for w in ("laugh", "danced", "joy")):
-        cues.append("light playful music")
-    if any(w in t for w in ("night", "dark")):
-        cues.append("quiet night ambience")
-    return ", ".join(cues) or "soft room tone, gentle underscore"
 
 
 def get_intelligence() -> StoryIntelligence:

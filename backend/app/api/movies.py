@@ -363,7 +363,8 @@ def build_estimate(db: Session, m: Movie) -> tuple[costs.ProductionEstimate, lis
         versions.append(f"{sc.id}:{sb.version if sb else 0}:{sb.status if sb else '-'}")
         shots = (sb.shots if sb else None) or [{"duration_sec": float(sc.duration_sec)}]
         durs = [float(s.get("duration_sec") or 4) for s in shots]
-        video_secs = sum(costs.video_billed_seconds(sum(durs[i] for i in seg)) for seg in costs.plan_segments(durs))
+        billed = getattr(get_providers().video, "billed_seconds", costs.video_billed_seconds)
+        video_secs = sum(billed(sum(durs[i] for i in seg)) for seg in costs.plan_segments(durs))
         chars = len(sc.narration or "") + sum(len(d.get("line", "")) for d in sc.dialogue or [])
         items.append(costs.SceneEstimate(
             str(sc.id), sc.scene_number, sc.title, float(sc.duration_sec), image_cents=0,
@@ -507,6 +508,51 @@ def retry_production(movie_id: uuid.UUID, user: Profile = Depends(current_user),
     m.status, m.error_message = "producing", None
     db.commit()
     return {"reset_jobs": reset}
+
+
+# --------------------------------------------------------------------------- usage
+@router.get("/movies/{movie_id}/usage")
+def movie_usage(movie_id: uuid.UUID, user: Profile = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    """Everything this project has used: provider calls and cost, generated assets (real vs demo), scenes
+    produced, failed generations and the credit ledger."""
+    from app.db.models import CreditTransaction
+    m = owned(db, Movie, movie_id, user)
+    usage = db.scalars(select(UsageRecord).where(UsageRecord.movie_id == m.id)).all()
+    by: dict[tuple, dict] = {}
+    for u in usage:
+        d = by.setdefault((u.provider, u.operation), {"provider": u.provider, "operation": u.operation, "calls": 0,
+                                                      "units": 0.0, "unit_type": u.unit_type, "cost_cents": 0,
+                                                      "simulated_calls": 0, "failed_calls": 0})
+        d["calls"] += 1
+        d["units"] = round(d["units"] + float(u.units or 0), 2)
+        d["cost_cents"] += u.cost_cents
+        d["simulated_calls"] += int(u.is_simulated)
+        d["failed_calls"] += int(not u.success)
+    assets = db.scalars(select(GeneratedAsset).where(GeneratedAsset.movie_id == m.id)).all()
+    by_type: dict[str, dict] = {}
+    for a in assets:
+        d = by_type.setdefault(a.asset_type, {"asset_type": a.asset_type, "real": 0, "demo": 0})
+        d["demo" if a.is_simulated else "real"] += 1
+    jobs = db.scalars(select(GenerationJob).where(GenerationJob.movie_id == m.id)
+                      .order_by(GenerationJob.created_at.desc())).all()
+    failed = [{**ser.job(j)} for j in jobs if j.status == queue.FAILED]
+    retried = sum(j.retry_count for j in jobs)
+    scenes = production_scenes(db, m)
+    tx = db.scalars(select(CreditTransaction).where(CreditTransaction.movie_id == m.id)).all()
+    held = -sum(t.amount for t in tx if t.kind == "hold")
+    refunded = sum(t.amount for t in tx if t.kind == "refund")
+    return {
+        "scenes": {"total": len(scenes), "produced": sum(1 for s in scenes if s.status == "produced"),
+                   "storyboarded": sum(1 for s in scenes if latest_storyboard(db, s.id) is not None)},
+        "api_usage": sorted(by.values(), key=lambda d: (d["provider"], d["operation"])),
+        "api_calls": len(usage), "real_api_calls": sum(1 for u in usage if not u.is_simulated),
+        "assets": sorted(by_type.values(), key=lambda d: d["asset_type"]),
+        "cost": {"estimated_cents": m.estimated_cost_cents, "actual_cents": sum(u.cost_cents for u in usage)},
+        "credits": {"held": held, "refunded": refunded, "consumed": max(0, held - refunded),
+                    "balance": user.credits_balance},
+        "failures": {"failed_jobs": len(failed), "retries": retried, "recent": failed[:10]},
+        "active_jobs": sum(1 for j in jobs if j.status in queue.ACTIVE),
+    }
 
 
 # --------------------------------------------------------------------------- theatre

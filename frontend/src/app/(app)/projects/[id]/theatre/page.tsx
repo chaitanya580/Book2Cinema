@@ -2,6 +2,7 @@
 
 import { Captions, Download, FlaskConical, ShieldCheck } from "lucide-react";
 import { useProject } from "@/components/project";
+import { UsagePanel } from "@/components/usage-panel";
 import { Badge, Card, ErrorText, LinkButton, Notice, Skeleton } from "@/components/ui";
 import { bytes, duration, styleLabel, usd } from "@/lib/format";
 import { useResource } from "@/lib/hooks";
@@ -131,6 +132,7 @@ export default function TheatrePage() {
             </p>
             {r.sha256 && <p className="mt-2 break-all font-mono">sha256 {r.sha256.slice(0, 16)}…</p>}
           </Card>
+          <UsagePanel movieId={project.id} />
         </aside>
       </div>
     </div>

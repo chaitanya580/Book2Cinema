@@ -96,13 +96,27 @@ class AnthropicLLM(LLMProvider):
                 if attempt == 1:
                     raise PermanentProviderError(f"{operation}: model output failed validation") from ve
                 messages = messages + [
-                    {"role": "assistant", "content": text},
+                    {"role": "assistant", "content": msg.content},  # returned unchanged (thinking blocks included)
                     {"role": "user", "content": f"That JSON failed validation:\n{ve}\nReturn corrected JSON only."},
                 ]
         usage = Usage(self.name, operation, self.model, in_tok + out_tok, "tokens",
                       llm_cost_cents(in_tok, out_tok), int((time.monotonic() - started) * 1000))
         log(logger, logging.INFO, "llm call ok", operation=operation, input_tokens=in_tok, output_tokens=out_tok)
         return parsed, usage
+
+
+    def check(self) -> dict:
+        """Verifies the key and model without generating anything (a model lookup)."""
+        a = self._anthropic
+        try:
+            m = self.client.models.retrieve(self.model)
+        except (a.AuthenticationError, a.PermissionDeniedError):
+            return {"ok": False, "detail": "The API key was rejected."}
+        except a.NotFoundError:
+            return {"ok": False, "detail": f"Model {self.model} is not available to this key."}
+        except a.APIError as e:
+            return {"ok": False, "detail": f"Anthropic API error: {e.__class__.__name__}"}
+        return {"ok": True, "detail": f"Key accepted; model {getattr(m, 'id', self.model)} available."}
 
 
 def get_llm() -> LLMProvider | None:

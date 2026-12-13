@@ -10,8 +10,8 @@ import pytest
 
 from app.providers.base import PermanentProviderError, TransientProviderError
 from app.providers.llm import AnthropicLLM
-from app.providers.media import (ElevenLabsClient, ElevenLabsSFX, ElevenLabsVoice, ReplicateClient, ReplicateImage,
-                                 ReplicateVideo, classify_voice)
+from app.providers.media import (ElevenLabsClient, ElevenLabsMusic, ElevenLabsSFX, ElevenLabsVoice, ReplicateClient,
+                                 ReplicateImage, ReplicateVideo, classify_voice)
 from app.schemas.story import ContinuityReview
 from app.services import costs
 from app.services.continuity import check_scene
@@ -115,9 +115,83 @@ def test_elevenlabs_voice_and_sfx(tmp_path):
     assert seen[0][0] == "/v1/text-to-speech/abc123" and seen[0][1]["text"] == "Hello there"
     assert seen[0][2] == "el_key" and res.usage.unit_type == "characters"
     ElevenLabsSFX(c).generate(prompt="clock ticking", seconds=99, out=tmp_path / "s.mp3")
-    assert seen[1][0] == "/v1/sound-generation" and seen[1][1]["duration_seconds"] == 22.0
+    assert seen[1][0] == "/v1/sound-generation" and seen[1][1]["duration_seconds"] == 30.0  # API maximum
     with pytest.raises(PermanentProviderError):
         v.synthesize(text="x" * 5001, voice="abc", out=tmp_path / "v2.mp3")
+
+
+def test_elevenlabs_music_is_instrumental_and_voices_listed(tmp_path):
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == "/v1/voices":
+            return httpx.Response(200, json={"voices": [{"voice_id": "v1abcdefghijklmnop", "name": "George",
+                                                         "labels": {"gender": "male", "age": "middle aged"}}]})
+        if req.method == "GET" and req.url.path == "/v1/user":
+            return httpx.Response(200, json={"subscription": {"character_limit": 10000, "character_count": 2500}})
+        seen.append((req.url.path, json.loads(req.content)))
+        return httpx.Response(200, content=b"ID3audio")
+
+    c = ElevenLabsClient("el_key", 10, transport=httpx.MockTransport(handler))
+    ElevenLabsMusic(c, "music_v1").compose(prompt="score", seconds=1000, out=tmp_path / "m.mp3")
+    path, body = seen[0]
+    assert path == "/v1/music" and body["force_instrumental"] is True and body["model_id"] == "music_v1"
+    assert body["music_length_ms"] == 600_000  # clamped to the API maximum
+    voices = ElevenLabsVoice(c, "eleven_multilingual_v2", "narr").list_voices()
+    assert voices == [{"id": "v1abcdefghijklmnop", "name": "George", "description": "male, middle aged"}]
+    chk = c.check()
+    assert chk["ok"] is True and "7,500" in chk["detail"]
+    bad = ElevenLabsClient("x", 10, transport=httpx.MockTransport(lambda r: httpx.Response(401))).check()
+    assert bad["ok"] is False
+
+
+def test_replicate_multi_reference_and_account_check(tmp_path):
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST":
+            seen["path"] = req.url.path
+            seen["body"] = json.loads(req.content)
+            return httpx.Response(201, json={"status": "succeeded", "output": "https://cdn.example/o.png",
+                                             "urls": {"get": "https://api.replicate.com/v1/predictions/1"}})
+        if req.url.path == "/v1/account":
+            return httpx.Response(200, json={"username": "studio"})
+        return httpx.Response(200, content=PNG)
+
+    client = ReplicateClient("r8", 10, 10, transport=httpx.MockTransport(handler))
+    a, b, c = (tmp_path / "a.png", tmp_path / "b.png", tmp_path / "c.png")
+    for p in (a, b, c):
+        p.write_bytes(PNG)
+    img = ReplicateImage(client, "black-forest-labs/flux-kontext-pro", "flux-kontext-apps/multi-image-kontext-pro")
+    res = img.generate(prompt="Two characters talk", out=tmp_path / "o.png", aspect_ratio="16:9",
+                       reference_images=[a, b, c], reference_labels=["Robert", "The Angel", "The Pope"],
+                       operation="storyboard_image")
+    assert seen["path"] == "/v1/models/flux-kontext-apps/multi-image-kontext-pro/predictions"
+    body = seen["body"]["input"]
+    assert body["input_image_1"].startswith("data:") and body["input_image_2"].startswith("data:")
+    assert "reference image 2 shows The Angel" in body["prompt"]
+    assert res.metadata["references_used"] == 2 and res.metadata["references_prompt_only"] == ["The Pope"]
+    assert client.check() == {"ok": True, "detail": "Token accepted for account 'studio'."}
+
+
+def test_video_model_input_mapping(tmp_path):
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST":
+            seen["body"] = json.loads(req.content)["input"]
+            return httpx.Response(201, json={"status": "succeeded", "output": "https://cdn.example/v.mp4",
+                                             "urls": {"get": "https://api.replicate.com/p/1"}})
+        return httpx.Response(200, content=b"MP4")
+
+    client = ReplicateClient("r8", 10, 10, transport=httpx.MockTransport(handler))
+    kling = ReplicateVideo(client, "kwaivgi/kling-v2.1", mode="pro")
+    kling.generate(prompt="p", start_image=_png(tmp_path), out=tmp_path / "v.mp4", duration_sec=8, aspect_ratio="1:1")
+    assert seen["body"]["duration"] == 10 and seen["body"]["mode"] == "pro" and "start_image" in seen["body"]
+    assert "aspect_ratio" not in seen["body"]  # follows the start frame
+    other = ReplicateVideo(client, "acme/i2v", image_field="first_frame_image", durations=(6,))
+    other.generate(prompt="p", start_image=_png(tmp_path), out=tmp_path / "w.mp4", duration_sec=4, aspect_ratio="1:1")
+    assert "first_frame_image" in seen["body"] and seen["body"]["duration"] == 6 and "mode" not in seen["body"]
 
 
 def test_voice_classification():

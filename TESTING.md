@@ -79,6 +79,18 @@ cd frontend && E2E_EMAIL=admin@example.com E2E_SHOTS=/tmp/shots npm run test:e2e
 11. Checks the dashboard and the admin dashboard.
 12. Signs out, signs up as a second user, and asserts that user gets "Movie not found." for the first user's project.
 
+`e2e/new-story.mjs` (`npm run test:e2e:story`) runs the same pipeline on a story with **no curated data**: `samples/robert_of_sicily.pdf`, a PDF without metadata. It asserts:
+
+- the title and author are read from the page;
+- the analysis names Robert, uses the text's own descriptions and keeps the original ending, with no demo-story data;
+- a character voice and a narrator voice can be chosen;
+- every storyboard frame is labelled "Demo placeholder" and lists the character references it used;
+- the Usage panel shows every scene produced and 0 failures;
+- the movie plays at close to the requested runtime;
+- after signing out and back in, the project, movie and chosen voice are still there.
+
+The backend counterpart is `tests/test_story_analysis.py`.
+
 Sample books in all three formats live in `samples/`. Regenerate them with `backend/scripts/make_sample_books.py`.
 
 ## Last recorded results

@@ -20,3 +20,24 @@ export function SimulatedBadge({ simulated, what = "Demo placeholder" }: { simul
     </Badge>
   );
 }
+
+/** One label vocabulary for every generated asset: real AI output, demo placeholder, failed or pending. */
+export function AssetBadge({
+  asset,
+  pending,
+  failed,
+}: {
+  asset?: { is_simulated: boolean; provider: string; model?: string | null } | null;
+  pending?: boolean;
+  failed?: boolean;
+}) {
+  if (failed) return <Badge tone="bad" className="whitespace-nowrap">Generation failed</Badge>;
+  if (pending) return <Badge tone="gold" className="whitespace-nowrap">Generating…</Badge>;
+  if (!asset) return null;
+  if (asset.is_simulated) return <Badge tone="demo" className="whitespace-nowrap" title="Placeholder made without an AI provider">Demo placeholder</Badge>;
+  return (
+    <Badge tone="ok" className="whitespace-nowrap" title={asset.model ? `${asset.provider} · ${asset.model}` : asset.provider}>
+      AI-generated · {asset.provider}
+    </Badge>
+  );
+}

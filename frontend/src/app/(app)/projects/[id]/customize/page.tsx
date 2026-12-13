@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { Check } from "lucide-react";
 import { useProject } from "@/components/project";
+import { VoiceSelect } from "@/components/voice-select";
 import { Button, Card, ErrorText, Field, Input, Notice, PageHeader, Select, Textarea } from "@/components/ui";
 import { api } from "@/lib/api";
 import { duration, STYLES } from "@/lib/format";
@@ -51,10 +52,10 @@ export default function CustomizePage() {
   };
 
   async function save() {
-    const { visual_style, adaptation_mode, language, aspect_ratio, narration, dialogue, subtitles, preferred_ending, target_runtime_sec } = s;
+    const { visual_style, adaptation_mode, language, aspect_ratio, narration, dialogue, subtitles, preferred_ending, target_runtime_sec, narrator_voice } = s;
     await api(`/api/movies/${project.id}`, {
       method: "PATCH",
-      body: { title: title.trim(), settings: { visual_style, adaptation_mode, language, aspect_ratio, narration, dialogue, subtitles, preferred_ending, target_runtime_sec } },
+      body: { title: title.trim(), settings: { visual_style, adaptation_mode, language, aspect_ratio, narration, dialogue, subtitles, preferred_ending, target_runtime_sec, narrator_voice: narrator_voice ?? "" } },
     });
     await reload();
     setSaved(true);
@@ -125,6 +126,9 @@ export default function CustomizePage() {
             </Field>
             <Field label="Narration">
               <Segmented name="Narration" value={s.narration} onChange={(v) => set("narration", v)} options={[{ id: "none", label: "None" }, { id: "minimal", label: "Minimal" }, { id: "balanced", label: "Balanced" }, { id: "rich", label: "Rich" }]} />
+            </Field>
+            <Field label="Narrator voice" hint="Character voices are chosen in the character studio.">
+              <VoiceSelect value={s.narrator_voice ?? ""} onChange={(v) => set("narrator_voice", v)} emptyLabel="Default narrator" />
             </Field>
             <Field label="Dialogue">
               <Segmented name="Dialogue" value={s.dialogue} onChange={(v) => set("dialogue", v)} options={[{ id: "book", label: "From the book" }, { id: "adapted", label: "Adapted" }, { id: "none", label: "None" }]} />

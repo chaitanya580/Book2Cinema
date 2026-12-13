@@ -19,10 +19,10 @@ from app.core.logging import log
 from app.db.models import (Book, BookChapter, Character, CharacterReference, GeneratedAsset, GenerationJob, Movie,
                            MovieRender, Scene, Screenplay, Storyboard, StoryAnalysis, UsageRecord)
 from app.jobs import queue
-from app.providers.base import PermanentProviderError
+from app.providers.base import PermanentProviderError, TransientProviderError
 from app.providers.registry import Providers, get_providers
 from app.schemas.story import ChapterAnalysis, SceneScript, ScenePlanItem, StoryAnalysisData
-from app.services import costs, ledger
+from app.services import costs, ffmpeg, ledger
 from app.services.assembly import SceneInput, VoiceLine, assemble
 from app.services.chapters import detect_chapters
 from app.services.continuity import check_scene
@@ -92,8 +92,12 @@ def h_extract_book(ctx: Ctx) -> dict:
     for ch in chapters:
         db.add(BookChapter(book_id=book.id, user_id=book.user_id, chapter_index=ch.index, title=ch.title,
                            content=ch.content, word_count=ch.word_count))
-    if extracted.title and book.title == book.original_filename.rsplit(".", 1)[0]:
+    from_filename = book.original_filename.rsplit(".", 1)[0]
+    if extracted.title and book.title in (from_filename, from_filename.replace("_", " ")):
+        old_title = book.title
         book.title = extracted.title[:200]
+        for m in db.scalars(select(Movie).where(Movie.book_id == book.id, Movie.title == old_title[:120])).all():
+            m.title = extracted.title[:120]  # the user has not renamed it yet: use the book's real title
     book.author = book.author or (extracted.author or None)
     book.word_count, book.status, book.error_message = extracted.word_count, "extracted", None
     db.commit()
@@ -304,9 +308,11 @@ def scene_dict(sc: Scene) -> dict:
             "dialogue": sc.dialogue, "narration": sc.narration, "duration_sec": float(sc.duration_sec)}
 
 
-def character_reference_files(ctx: Ctx, book_id: uuid.UUID, names: list[str]) -> list[Path]:
+def character_reference_files(ctx: Ctx, book_id: uuid.UUID, names: list[str]) -> list[tuple[Path, str]]:
+    """Primary (approved) reference images of the characters in a scene, in the scene's own order."""
     out = []
     chars = ctx.db.scalars(select(Character).where(Character.book_id == book_id, Character.name.in_(names))).all()
+    chars = sorted(chars, key=lambda c: names.index(c.name))
     for c in chars:
         ref = ctx.db.scalar(select(CharacterReference).where(CharacterReference.character_id == c.id,
                                                              CharacterReference.is_primary.is_(True)))
@@ -314,7 +320,7 @@ def character_reference_files(ctx: Ctx, book_id: uuid.UUID, names: list[str]) ->
             dest = ctx.work / "refs" / f"{c.id}{Path(ref.asset.storage_path).suffix}"
             if not dest.exists():
                 ctx.storage.download_to(ref.asset.storage_path, dest)
-            out.append(dest)
+            out.append((dest, c.name))
     return out
 
 
@@ -347,13 +353,14 @@ def h_generate_storyboard(ctx: Ctx) -> dict:
         if asset is None:
             res = ctx.providers.image.generate(
                 prompt=data.key_frame_prompt, out=ctx.work / f"sb_{sc.scene_number}.png",
-                aspect_ratio=settings.get("aspect_ratio", "16:9"), reference_images=refs,
+                aspect_ratio=settings.get("aspect_ratio", "16:9"), reference_images=[p for p, _ in refs],
+                reference_labels=[n for _, n in refs],
                 operation="storyboard_image", title=f"Scene {sc.scene_number} — {sc.title}",
                 subtitle=", ".join(sc.characters))
             asset = ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="storyboard_image", key=key,
                                       storage_key=f"{movie.user_id}/movies/{movie.id}/storyboards/{sc.id}_v{version}",
                                       movie_id=movie.id, scene_id=sc.id, job_id=job.id, prompt=data.key_frame_prompt,
-                                      metadata={"character_references": len(refs)})
+                                      metadata={"character_references": [n for _, n in refs]})
         for old in db.scalars(select(Storyboard).where(Storyboard.scene_id == sc.id)).all():
             old.status = "superseded"
         db.add(Storyboard(scene_id=sc.id, movie_id=movie.id, user_id=movie.user_id, version=version,
@@ -415,16 +422,58 @@ def h_produce_movie(ctx: Ctx) -> dict:
     return {"scenes": len(scenes), "run": run}
 
 
-def resolve_voice(ctx: Ctx, char: Character | None, speaker: str) -> str:
+def resolve_voice(ctx: Ctx, char: Character | None, speaker: str, narrator_voice: str = "") -> str:
+    """The voice for a line: the narrator voice chosen in the movie settings, a character's chosen voice, or one
+    picked from the character's description. Voice ids from the other mode (demo vs ElevenLabs) are replaced."""
     v = ctx.providers.voice
+    known = {x["id"] for x in _voice_ids(v)}
     if char is None:
-        return getattr(v, "narrator", "narrator") if speaker.lower() == "narrator" else v.pick_voice(speaker, "")
+        if speaker.lower() == "narrator":
+            if narrator_voice and ((v.is_simulated and narrator_voice in known)
+                                   or (not v.is_simulated and len(narrator_voice) >= 15)):
+                return narrator_voice
+            return getattr(v, "narrator", "narrator")
+        return v.pick_voice(speaker, "")
     vid = char.voice_id or ""
     if v.is_simulated and vid not in getattr(v, "VOICES", {}):
         vid = v.pick_voice(char.name, f"{char.voice_characteristics} {char.physical_appearance}")
     if not v.is_simulated and len(vid) < 15:  # a demo voice key, not a provider voice ID
         vid = v.pick_voice(char.name, f"{char.voice_characteristics} {char.physical_appearance}")
     return vid
+
+
+def verify_media(path: Path, kind: str) -> float:
+    """A provider's file must exist, be non-empty and decode as the expected media before it is stored.
+    Returns its duration. Raises a retryable error otherwise (a truncated download is usually transient)."""
+    if not path.exists() or path.stat().st_size == 0:
+        raise TransientProviderError(f"{kind} output file is missing or empty")
+    try:
+        info = ffmpeg.probe(path)
+        dur = ffmpeg.duration(path)
+    except ffmpeg.FFmpegError as e:
+        raise TransientProviderError(f"{kind} output is not a readable media file") from e
+    stream = "video" if kind == "video" else "audio"
+    if not ffmpeg.has_stream(info, stream) or dur <= 0:
+        raise TransientProviderError(f"{kind} output has no {stream} stream")
+    return dur
+
+
+def verify_scene_assets(ctx: Ctx, keys: list[str]) -> None:
+    """Before a scene is marked produced: every expected asset is recorded and present in storage at its
+    recorded size."""
+    for key in keys:
+        a = ledger.find_asset(ctx.db, key)
+        if a is None:
+            raise JobFailed(f"scene asset missing after generation: {key.split(':')[0]}")
+        if a.size_bytes and ctx.storage.size(a.storage_path) != a.size_bytes:
+            raise TransientProviderError(f"stored {key.split(':')[0]} does not match the generated file")
+
+
+def _voice_ids(v) -> list[dict]:  # noqa: ANN001
+    try:
+        return v.list_voices() if v.is_simulated else []  # real voice ids are validated by the provider itself
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def h_produce_scene(ctx: Ctx) -> dict:
@@ -464,6 +513,7 @@ def h_produce_scene(ctx: Ctx) -> dict:
                                                duration_sec=sum(float(p.get("duration_sec") or 4) for p in parts),
                                                aspect_ratio=settings.get("aspect_ratio", "16:9"),
                                                motion_hint=sc.scene_number + i)
+            verify_media(res.path, "video")
             ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="video_clip", key=key,
                               storage_key=f"{base}/clip_{i:02d}", movie_id=movie.id, scene_id=sc.id, job_id=job.id,
                               prompt=prompt, metadata={"order": i, "run": run, "shots": seg})
@@ -480,9 +530,10 @@ def h_produce_scene(ctx: Ctx) -> dict:
         key = f"voice:{sc.id}:r{run}:{i}"
         if ledger.find_asset(db, key) is None:
             ctx.progress(100 * step / steps, f"Scene {sc.scene_number}: recording {speaker}")
-            voice = resolve_voice(ctx, chars.get(speaker), speaker)
+            voice = resolve_voice(ctx, chars.get(speaker), speaker, settings.get("narrator_voice", ""))
             res = ctx.providers.voice.synthesize(text=text, voice=voice, out=ctx.work / f"voice{i}.mp3",
                                                  operation="narration" if speaker == "Narrator" else "dialogue")
+            verify_media(res.path, "voice")
             ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="voice", key=key,
                               storage_key=f"{base}/voice_{i:02d}", movie_id=movie.id, scene_id=sc.id, job_id=job.id,
                               prompt=text, metadata={"order": i, "speaker": speaker, "text": text, "voice": voice,
@@ -494,13 +545,19 @@ def h_produce_scene(ctx: Ctx) -> dict:
     if ledger.find_asset(db, key) is None and (sc.audio_instructions or "").strip():
         ctx.progress(100 * step / steps, f"Scene {sc.scene_number}: sound design")
         res = ctx.providers.sfx.generate(prompt=sc.audio_instructions or "room tone",
-                                         seconds=min(22.0, float(sc.duration_sec)), out=ctx.work / "sfx.mp3")
+                                         seconds=min(30.0, float(sc.duration_sec)), out=ctx.work / "sfx.mp3")
+        verify_media(res.path, "sfx")
         ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="sfx", key=key,
                           storage_key=f"{base}/sfx", movie_id=movie.id, scene_id=sc.id, job_id=job.id,
                           prompt=sc.audio_instructions, metadata={"run": run})
+    expected = [f"clip:{sc.id}:r{run}:seg{i}" for i in range(len(segments))]
+    expected += [f"voice:{sc.id}:r{run}:{i}" for i in range(len(lines))]
+    if (sc.audio_instructions or "").strip():
+        expected.append(f"sfx:{sc.id}:r{run}")
+    verify_scene_assets(ctx, expected)
     sc.status = "produced"
     db.commit()
-    return {"shots": len(shots), "voice_lines": len(lines)}
+    return {"shots": len(shots), "voice_lines": len(lines), "verified_assets": len(expected)}
 
 
 def h_generate_music(ctx: Ctx) -> dict:
@@ -518,6 +575,7 @@ def h_generate_music(ctx: Ctx) -> dict:
                   f"Themes: {', '.join(a.get('themes', []))}. Gentle, cinematic, no vocals, leaves room for dialogue.")
         ctx.progress(30, "Composing the score")
         res = ctx.providers.music.compose(prompt=prompt, seconds=seconds, out=ctx.work / "music.mp3")
+        verify_media(res.path, "music")
         ledger.save_asset(db, user_id=movie.user_id, result=res, asset_type="music", key=key,
                           storage_key=f"{movie.user_id}/movies/{movie.id}/run{run}/music", movie_id=movie.id,
                           job_id=job.id, prompt=prompt, metadata={"run": run})

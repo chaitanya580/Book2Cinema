@@ -1,6 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JobProgress } from "@/components/job-progress";
+import { AssetBadge } from "@/components/status";
 import { ProgressBar } from "@/components/ui";
 import type { Job } from "@/lib/types";
 
@@ -45,5 +46,18 @@ describe("DemoBanner", () => {
     expect(document.body.textContent).toContain("video");
     expect(document.body.textContent).not.toContain("story analysis");
     expect(document.body.textContent).toContain("not AI-generated");
+  });
+});
+
+describe("AssetBadge", () => {
+  it("never labels a demo placeholder as AI-generated", () => {
+    const { container, rerender } = render(<AssetBadge asset={{ is_simulated: true, provider: "demo" }} />);
+    expect(container.textContent).toBe("Demo placeholder");
+    rerender(<AssetBadge asset={{ is_simulated: false, provider: "replicate", model: "flux" }} />);
+    expect(container.textContent).toBe("AI-generated · replicate");
+    rerender(<AssetBadge asset={{ is_simulated: false, provider: "replicate" }} pending />);
+    expect(container.textContent).toBe("Generating…");
+    rerender(<AssetBadge asset={null} failed />);
+    expect(container.textContent).toBe("Generation failed");
   });
 });

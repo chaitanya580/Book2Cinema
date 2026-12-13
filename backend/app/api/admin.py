@@ -12,14 +12,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api import serializers as ser
-from app.api.deps import admin_user
+from app.api.deps import admin_user, current_user
 from app.core.config import get_settings
 from app.core.ratelimit import client_ip, limiter
 from app.db.models import (Book, CopyrightReport, GeneratedAsset, GenerationJob, Movie, MovieRender, Profile,
                            UsageRecord)
 from app.db.session import get_db, ping
 from app.jobs import queue
-from app.providers.registry import get_providers
+from app.providers.registry import check_providers, get_providers
 from app.schemas.api import CopyrightReportIn
 from app.services import ffmpeg, ledger
 from app.storage import LocalStorage, get_storage, guess_mime, verify_local_signature
@@ -57,6 +57,33 @@ def local_media(key: str, exp: int, sig: str, download: str | None = None) -> Fi
     headers = {"Cache-Control": "private, max-age=600"}
     return FileResponse(path, media_type=guess_mime(str(path)), filename=download,
                         content_disposition_type="attachment" if download else "inline", headers=headers)
+
+
+_voice_cache: dict[str, tuple[float, list[dict]]] = {}
+
+
+@router.get("/voices")
+def voices(user: Profile = Depends(current_user)) -> dict:
+    """Voices available for characters and the narrator (the provider's library, or the demo voices)."""
+    v = get_providers().voice
+    key = v.describe()["provider"]
+    hit = _voice_cache.get(key)
+    if hit is None or time.monotonic() - hit[0] > 600:
+        try:
+            hit = (time.monotonic(), v.list_voices())
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"Could not load the voice list from the provider ({e.__class__.__name__}).") \
+                from e
+        _voice_cache[key] = hit
+    return {"simulated": v.is_simulated, "provider": key, "default_narrator": getattr(v, "narrator", "narrator"),
+            "voices": hit[1]}
+
+
+@router.post("/admin/providers/check")
+def providers_check(_: Profile = Depends(admin_user)) -> dict:
+    """Authenticated no-cost request per configured provider: shows whether each key actually works."""
+    p = get_providers()
+    return {"status": p.status(), "checks": check_providers(p)}
 
 
 # --------------------------------------------------------------------------- copyright

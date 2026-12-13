@@ -67,7 +67,7 @@ def detect_chapters(book: ExtractedBook) -> list[Chapter]:
     for title, content in raw:
         for part_i, part in enumerate(_chunk(content, s.chunk_words)):
             idx = len(chapters)
-            base = title or f"Part {idx + 1}"
+            base = title or (book.title if len(raw) == 1 and book.title else f"Part {idx + 1}")
             chapters.append(Chapter(idx, base if part_i == 0 else f"{base} (cont. {part_i + 1})", part))
     return chapters
 

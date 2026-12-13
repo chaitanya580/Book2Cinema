@@ -2,9 +2,10 @@
 
 import clsx from "clsx";
 import { useState } from "react";
-import { Ban, CheckCircle2, Clapperboard, Coins, Play, RotateCcw } from "lucide-react";
+import { Ban, CheckCircle2, Clapperboard, Play, RotateCcw } from "lucide-react";
 import { useProject } from "@/components/project";
 import { JobStatusBadge } from "@/components/status";
+import { UsagePanel } from "@/components/usage-panel";
 import { Badge, Button, Card, ErrorText, LinkButton, Notice, PageHeader, ProgressBar, Skeleton } from "@/components/ui";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -171,12 +172,10 @@ function Progress({ st, onChange }: { st: ProductionStatus; onChange: () => Prom
         </Card>
       </div>
       <aside className="space-y-4">
-        <Card className="space-y-3 p-6 text-sm">
-          <h3 className="flex items-center gap-2 font-display text-lg text-paper"><Coins className="size-4 text-gold" aria-hidden />Cost</h3>
-          <div className="flex justify-between"><span className="text-mute">Estimated</span><span className="text-paper">{credits(st.cost.estimated_cents)}</span></div>
-          <div className="flex justify-between"><span className="text-mute">Spent so far</span><span className="text-paper">{credits(st.cost.actual_cents)}</span></div>
-          {st.cost.simulated_calls > 0 && <p className="text-xs text-warn">{st.cost.simulated_calls} steps used demo placeholders (free).</p>}
-        </Card>
+        {st.cost.simulated_calls > 0 && (
+          <Notice tone="warn">{st.cost.simulated_calls} steps used demo placeholders (free, not AI-generated).</Notice>
+        )}
+        <UsagePanel movieId={project.id} live={live} />
         <ErrorText error={act.error} />
         {live && (
           <Button

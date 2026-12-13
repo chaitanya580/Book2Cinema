@@ -21,6 +21,8 @@ class MovieSettings(BaseModel):
     subtitles: Literal["burned", "soft", "off"] = "burned"
     preferred_ending: str = Field(default="", max_length=500)
     target_runtime_sec: int = Field(default=240, ge=60, le=600)
+    # provider voice id for the narrator ("" = the configured default narrator voice)
+    narrator_voice: str = Field(default="", max_length=64, pattern=r"^[A-Za-z0-9_\-]*$")
 
 
 class MoviePatch(BaseModel):

@@ -76,7 +76,8 @@ class DemoImage(ImageProvider):
         return {"provider": "Demo placeholder frames (Pillow)", "model": None, "simulated": True}
 
     def generate(self, *, prompt: str, out: Path, aspect_ratio: str, reference_images: list[Path],
-                 operation: str, title: str = "", subtitle: str = "") -> MediaResult:
+                 operation: str, title: str = "", subtitle: str = "",
+                 reference_labels: list[str] | None = None) -> MediaResult:
         w, h = ffmpeg.size_for(aspect_ratio)
         w, h = w * 2, h * 2  # render at 2x for smooth camera moves
         portrait = operation == "character_image"
@@ -196,6 +197,10 @@ class DemoVoice(VoiceProvider):
 
     def pick_voice(self, name: str, description: str) -> str:
         return classify_voice(f"{name} {description}")
+
+    def list_voices(self) -> list[dict]:
+        return [{"id": k, "name": k.replace("_", " ").title(), "description": "Offline demo voice (espeak-ng)"}
+                for k in self.VOICES]
 
     def synthesize(self, *, text: str, voice: str, out: Path, operation: str = "voice") -> MediaResult:
         out = out.with_suffix(".wav")

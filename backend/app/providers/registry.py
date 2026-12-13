@@ -20,6 +20,8 @@ class Providers:
     voice: VoiceProvider
     music: MusicProvider
     sfx: SFXProvider
+    replicate: ReplicateClient | None = None
+    elevenlabs: ElevenLabsClient | None = None
 
     @property
     def any_simulated(self) -> bool:
@@ -40,6 +42,20 @@ class Providers:
         return {"demo_mode": self.any_simulated, "stages": stages}
 
 
+def _video(s, rep: ReplicateClient | None) -> VideoProvider:  # noqa: ANN001
+    """Video adapter registry. To add a provider, implement ``VideoProvider`` and add a branch here."""
+    choice = s.video_provider
+    if choice == "demo" or (choice == "auto" and rep is None):
+        return DemoVideo()
+    if choice in ("replicate", "auto"):
+        if rep is None:
+            raise RuntimeError("VIDEO_PROVIDER=replicate needs REPLICATE_API_TOKEN")
+        durations = tuple(int(x) for x in s.replicate_video_durations.split(",") if x.strip())
+        return ReplicateVideo(rep, s.replicate_video_model, s.replicate_video_mode, s.replicate_video_image_field,
+                              durations or (5, 10))
+    raise RuntimeError(f"unknown VIDEO_PROVIDER {choice!r}")
+
+
 @lru_cache
 def get_providers() -> Providers:
     s = get_settings()
@@ -48,9 +64,22 @@ def get_providers() -> Providers:
     el = ElevenLabsClient(s.elevenlabs_api_key, s.provider_timeout_seconds) if s.elevenlabs_api_key else None
     return Providers(
         llm=get_llm(),
-        image=ReplicateImage(rep, s.replicate_image_model) if rep else DemoImage(),
-        video=ReplicateVideo(rep, s.replicate_video_model) if rep else DemoVideo(),
+        image=ReplicateImage(rep, s.replicate_image_model, s.replicate_multi_image_model) if rep else DemoImage(),
+        video=_video(s, rep),
         voice=ElevenLabsVoice(el, s.elevenlabs_model, s.elevenlabs_narrator_voice) if el else DemoVoice(),
-        music=ElevenLabsMusic(el) if el else DemoMusic(),
+        music=ElevenLabsMusic(el, s.elevenlabs_music_model) if el else DemoMusic(),
         sfx=ElevenLabsSFX(el) if el else DemoSFX(),
+        replicate=rep, elevenlabs=el,
     )
+
+
+def check_providers(p: Providers) -> dict:
+    """Cheap authenticated requests per configured provider. Generates nothing and costs nothing."""
+    out = {}
+    out["anthropic"] = p.llm.check() if p.llm is not None and hasattr(p.llm, "check") else \
+        {"ok": None, "detail": "Not configured (set ANTHROPIC_API_KEY). Story stages use the non-AI analyser."}
+    out["replicate"] = p.replicate.check() if p.replicate else \
+        {"ok": None, "detail": "Not configured (set REPLICATE_API_TOKEN). Images and video are demo placeholders."}
+    out["elevenlabs"] = p.elevenlabs.check() if p.elevenlabs else \
+        {"ok": None, "detail": "Not configured (set ELEVENLABS_API_KEY). Voices, music and SFX are demo audio."}
+    return out

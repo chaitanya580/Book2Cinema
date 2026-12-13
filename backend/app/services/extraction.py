@@ -174,11 +174,47 @@ def pdf_paragraphs(raw: str) -> str:
         if is_heading:
             out += ["", stripped, ""]
             continue
+        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        if _BYLINE.match(stripped) or (len(stripped) < typical * 0.6 and not re.search(r"[.!?,;:\"”’)]$", stripped)
+                                       and nxt[:1].isupper() and len(stripped.split()) <= 10):
+            out += ["", stripped, ""]  # a short unpunctuated line is a title, heading or byline
+            continue
         out.append(stripped)
         ends_sentence = re.search(r"[.!?:\"”’)]$", stripped)
         if ends_sentence and len(stripped) < typical * 0.85 and i + 1 < len(lines):
             out.append("")
     return "\n".join(out)
+
+
+_BYLINE = re.compile(r"^\s*by\s+([A-Z][\w.'’\- ]{1,60}?)\s*(?:\(.*\))?\s*$", re.IGNORECASE)
+
+
+def split_front_matter(book: ExtractedBook) -> None:
+    """Moves a leading title line and "By <author>" byline out of the story text into metadata, so they
+    are not mistaken for the first sentence of the story (summaries, loglines, scene one)."""
+    if not book.sections:
+        return
+    first = book.sections[0]
+    paras = [p for p in re.split(r"\n\s*\n", first.text) if p.strip()]
+    if len(paras) < 2:
+        return
+    title = author = None
+    i = 0
+    head = paras[0].strip()
+    if (len(head.split()) <= 10 and "\n" not in head and not re.search(r"[.!?,;:\"”]$", head)
+            and not re.match(r"^(chapter|part|book|act)\b", head, re.IGNORECASE)):
+        title, i = head, 1
+    if i < len(paras) and (m := _BYLINE.match(paras[i].strip())):
+        author, i = m.group(1).strip(), i + 1
+    if title and author is None and book.title and book.title.lower() != title.lower():
+        return  # an unrelated short first line (e.g. an epigraph) — leave the text alone
+    if title is None and author is None:
+        return
+    if title and head.isupper() and author is None:
+        return  # ALL-CAPS headings are chapter titles; chapter detection handles them
+    book.title = book.title or (title.title() if title and title.isupper() else title)
+    book.author = book.author or author
+    book.sections[0] = Section(first.title, "\n\n".join(p.strip() for p in paras[i:]), first.is_heading_boundary)
 
 
 def _merge_pages(pages: list[Section]) -> list[Section]:
@@ -329,6 +365,7 @@ def extract_book(filename: str, data: bytes) -> ExtractedBook:
         raise ExtractionError(f"File is larger than {s.max_upload_mb} MB.")
     fmt = detect_format(filename, data)
     book = {"pdf": _extract_pdf, "epub": _extract_epub, "docx": _extract_docx, "txt": _extract_txt}[fmt](data)
+    split_front_matter(book)
     wc = book.word_count
     if wc < 150:
         raise ExtractionError(f"Only {wc} words of story text were found; at least 150 are needed to adapt a story.")

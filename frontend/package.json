@@ -9,7 +9,8 @@
     "lint": "eslint",
     "test": "vitest run",
     "test:e2e": "node e2e/journey.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:e2e:story": "node e2e/new-story.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",

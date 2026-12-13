@@ -72,6 +72,8 @@ For production, run the worker as its own process (`python -m app.worker`) with 
 | [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md) | Tables, RLS, storage policies |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | Supabase, Render (API and worker), Netlify or Vercel |
 | [TESTING.md](TESTING.md) | Test suites and how to run them |
+| [PHASE_2_AUDIT.md](PHASE_2_AUDIT.md) | What is functional, partial, demo or missing, and why |
+| [PROVIDERS.md](PROVIDERS.md) | Each AI integration, its request format, and how to verify keys |
 | [.env.example](.env.example) · [frontend/.env.example](frontend/.env.example) | Configuration |
 
 ## Repository layout
@@ -87,18 +89,19 @@ netlify.toml        Netlify build for the frontend
 
 ## Status
 
-MVP complete; verified on 13 December 2026. Every stage of the pipeline works end to end. Stages without API keys run in labelled demo mode.
+Phase 2 verified on 13 December 2026 (see PHASE_2_AUDIT.md and PROVIDERS.md). Every stage works end to end. Stages without API keys run in clearly labelled demo mode.
 
 | Check | Result |
 |---|---|
-| Backend test suite (SQLite) | 37 passed, 1 skipped (the Postgres-only queue test) |
-| Backend on PostgreSQL 16 with the Supabase migrations | e2e workflow, security and queue suites passed during phase 6. Not re-run after the final frontend-related API tweak (an added `character_id` field on character jobs) |
-| Frontend | `tsc`, ESLint and `next build` clean; 18 Vitest tests pass |
-| Browser journey (Playwright, Chromium) | Passed. Sign-up → EPUB upload with rights declaration → chapters extracted → demo project → analysis approved → character portrait and cast approved → customization → screenplay → storyboard → estimate accepted → production → verified 3:20, 1280×720 MP4 plays and seeks in the theatre → admin dashboard → a second user gets "Movie not found." for the first user's project. About 2 minutes in demo mode |
-| Clean-environment install | `pip install -r backend/requirements.txt` in a fresh venv imports the API and worker |
+| Backend test suite (SQLite) | 46 passed, 1 skipped (the Postgres-only queue test) |
+| Backend on PostgreSQL 16 | Passed in Phase 1; not re-run for Phase 2 (no schema changes) |
+| Frontend | `tsc`, ESLint and `next build` clean; 19 Vitest tests pass |
+| Browser journey: demo project (`npm run test:e2e`) | Passed: full pipeline → verified 3:20 1280×720 MP4 → cross-user isolation |
+| Browser journey: unseen public-domain story (`npm run test:e2e:story`) | Passed: *Robert of Sicily* PDF → title and author from the page → analysis from the text → voice choices → labelled demo frames with character references → Usage panel → verified 4:02 MP4 (240 s requested) → sign out and in, all data still there |
+| Provider check (`scripts/check_providers.py`) | Runs; reports all three providers "not set" here |
 
 **Not verified here:**
-- Real provider calls. No Anthropic, Replicate or ElevenLabs keys were available. The adapters are covered by mocked-HTTP tests, and every stage falls back to labelled demo providers.
+- Real provider calls. No Anthropic, Replicate or ElevenLabs keys were available. The adapters are covered by mocked-HTTP tests, and every stage falls back to labelled demo providers. The ElevenLabs request formats were checked against the official SDK source; the Replicate model input names could not be re-checked from this environment (see PROVIDERS.md).
 - Supabase Auth and Storage against a real project. The adapters are implemented and unit-tested; RLS was tested on local Postgres via the shim.
 - The Docker image build. No Docker daemon was available.
 - Deployment to Render or Netlify. Configuration is included but nothing was deployed.

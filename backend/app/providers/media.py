@@ -23,7 +23,8 @@ logger = logging.getLogger("b2c.media")
 class ImageProvider(Provider):
     @abstractmethod
     def generate(self, *, prompt: str, out: Path, aspect_ratio: str, reference_images: list[Path],
-                 operation: str, title: str = "", subtitle: str = "") -> MediaResult: ...
+                 operation: str, title: str = "", subtitle: str = "",
+                 reference_labels: list[str] | None = None) -> MediaResult: ...
 
 
 class VideoProvider(Provider):
@@ -38,6 +39,10 @@ class VoiceProvider(Provider):
 
     @abstractmethod
     def pick_voice(self, name: str, description: str) -> str: ...
+
+    def list_voices(self) -> list[dict]:
+        """Voices a user can choose from: [{"id", "name", "description"}]."""
+        return []
 
 
 class MusicProvider(Provider):
@@ -94,6 +99,18 @@ class ReplicateClient:
             raise PermanentProviderError("replicate returned no output")
         return url
 
+    def check(self) -> dict:
+        """Verifies the token without running a model (GET /v1/account)."""
+        try:
+            r = self.http.get(f"{self.API}/account")
+        except httpx.HTTPError as e:
+            return {"ok": False, "detail": f"Could not reach Replicate: {e.__class__.__name__}"}
+        if r.status_code in (401, 403):
+            return {"ok": False, "detail": "The API token was rejected."}
+        if r.status_code >= 300:
+            return {"ok": False, "detail": f"Replicate returned HTTP {r.status_code}."}
+        return {"ok": True, "detail": f"Token accepted for account '{r.json().get('username', '?')}'."}
+
     def download(self, url: str, out: Path) -> Path:
         out.parent.mkdir(parents=True, exist_ok=True)
         r = call_with_retries(lambda: self.http.get(url, follow_redirects=True), provider="replicate")
@@ -104,49 +121,87 @@ class ReplicateClient:
 
 
 class ReplicateImage(ImageProvider):
+    """FLUX Kontext on Replicate. One approved character reference → ``input_image`` on the single-image
+    model; two or more → ``input_image_1``/``input_image_2`` on the multi-image model, so both characters in a
+    two-hander keep their approved look. Kontext models accept at most two references; any further characters
+    are described in the prompt only, and the asset records that."""
     name = "replicate"
 
-    def __init__(self, client: ReplicateClient, model: str) -> None:
-        self.client, self.model = client, model
+    def __init__(self, client: ReplicateClient, model: str, multi_model: str = "") -> None:
+        self.client, self.model, self.multi_model = client, model, multi_model
 
     def describe(self) -> dict:
-        return {"provider": "Replicate", "model": self.model, "simulated": False}
+        return {"provider": "Replicate", "model": self.model, "multi_reference_model": self.multi_model or None,
+                "simulated": False}
 
     def generate(self, *, prompt: str, out: Path, aspect_ratio: str, reference_images: list[Path],
-                 operation: str, title: str = "", subtitle: str = "") -> MediaResult:
+                 operation: str, title: str = "", subtitle: str = "",
+                 reference_labels: list[str] | None = None) -> MediaResult:
         require(prompt, "prompt")
         started = time.monotonic()
-        inputs: dict = {"prompt": prompt[:2000], "aspect_ratio": aspect_ratio, "output_format": "png"}
         refs = [p for p in reference_images if p.exists()]
-        if refs:
-            # Kontext-style models condition on a reference image to keep characters consistent.
-            inputs["input_image"] = _data_uri(refs[0])
-        url = self.client.run(self.model, inputs)
+        labels = (reference_labels or [])[: len(refs)]
+        model = self.model
+        inputs: dict = {"aspect_ratio": aspect_ratio, "output_format": "png"}
+        used = refs[:1]
+        if len(refs) >= 2 and self.multi_model:
+            model, used = self.multi_model, refs[:2]
+            inputs["input_image_1"], inputs["input_image_2"] = _data_uri(used[0]), _data_uri(used[1])
+        elif refs:
+            inputs["input_image"] = _data_uri(used[0])
+        if used and labels:
+            who = "; ".join(f"reference image {i + 1} shows {lab}" for i, lab in enumerate(labels[: len(used)]))
+            prompt = f"{prompt}\nKeep each character's face, hair and costume identical to the references ({who})."
+        inputs["prompt"] = prompt[:2000]
+        url = self.client.run(model, inputs)
         self.client.download(url, out)
-        return MediaResult(out, "image/png", Usage(self.name, operation, self.model, 1, "images",
+        return MediaResult(out, "image/png", Usage(self.name, operation, model, 1, "images",
                                                    costs.image_cost(False), int((time.monotonic() - started) * 1000)),
-                           provider=self.name, model=self.model, metadata={"references_used": len(refs)})
+                           provider=self.name, model=model,
+                           metadata={"references_used": len(used), "references_available": len(refs),
+                                     "references_prompt_only": labels[len(used):]})
+
+
+VIDEO_MODEL_INPUTS = {
+    # Known Replicate image-to-video models: input field names and the clip lengths they accept.
+    "kwaivgi/kling-v2.1": {"image_field": "start_image", "durations": (5, 10), "mode": True, "negative": True},
+}
 
 
 class ReplicateVideo(VideoProvider):
+    """Image-to-video on Replicate, conditioned on the approved storyboard frame (which itself carries the
+    character references). Models listed in ``VIDEO_MODEL_INPUTS`` use their documented inputs; any other
+    model uses the field names configured in REPLICATE_VIDEO_IMAGE_FIELD / REPLICATE_VIDEO_DURATIONS."""
     name = "replicate"
 
-    def __init__(self, client: ReplicateClient, model: str) -> None:
-        self.client, self.model = client, model
+    def __init__(self, client: ReplicateClient, model: str, mode: str = "standard", image_field: str = "start_image",
+                 durations: tuple[int, ...] = (5, 10)) -> None:
+        self.client, self.model, self.mode = client, model, mode
+        known = VIDEO_MODEL_INPUTS.get(model)
+        self.spec = known or {"image_field": image_field, "durations": durations, "mode": False, "negative": False}
 
     def describe(self) -> dict:
-        return {"provider": "Replicate", "model": self.model, "simulated": False}
+        return {"provider": "Replicate", "model": self.model, "simulated": False,
+                "input_mapping": "built-in" if self.model in VIDEO_MODEL_INPUTS else "configured"}
+
+    def billed_seconds(self, duration_sec: float) -> int:
+        allowed = sorted(self.spec["durations"])
+        return next((d for d in allowed if duration_sec <= d + 0.5), allowed[-1])
 
     def generate(self, *, prompt: str, start_image: Path, out: Path, duration_sec: float, aspect_ratio: str,
                  motion_hint: int = 0) -> MediaResult:
         require(prompt, "prompt")
         if not start_image.exists():
             raise PermanentProviderError("video generation needs the storyboard start frame")
-        billed = costs.video_billed_seconds(duration_sec)
+        billed = self.billed_seconds(duration_sec)
         started = time.monotonic()
-        url = self.client.run(self.model, {"prompt": prompt[:2000], "start_image": _data_uri(start_image),
-                                           "duration": billed, "aspect_ratio": aspect_ratio,
-                                           "negative_prompt": "text, watermark, distorted faces, extra limbs"})
+        # aspect ratio follows the start frame, which was generated at the movie's aspect ratio
+        inputs: dict = {"prompt": prompt[:2000], self.spec["image_field"]: _data_uri(start_image), "duration": billed}
+        if self.spec["mode"]:
+            inputs["mode"] = self.mode
+        if self.spec["negative"]:
+            inputs["negative_prompt"] = "text, watermark, distorted faces, extra limbs, changing costume"
+        url = self.client.run(self.model, inputs)
         self.client.download(url, out)
         return MediaResult(out, "video/mp4", Usage(self.name, "video_clip", self.model, billed, "seconds",
                                                    costs.video_cost(billed, False),
@@ -181,6 +236,29 @@ class ElevenLabsClient:
     def __init__(self, key: str, timeout: float, transport: httpx.BaseTransport | None = None) -> None:
         self.http = httpx.Client(timeout=timeout, transport=transport, headers={"xi-api-key": key})
 
+    def get_json(self, path: str) -> dict:
+        r = call_with_retries(lambda: self.http.get(f"{self.API}{path}"), provider="elevenlabs")
+        if r.status_code >= 300:
+            raise classify_http_error("elevenlabs", r)
+        return r.json()
+
+    def check(self) -> dict:
+        """Verifies the key without generating audio (GET /v1/user)."""
+        try:
+            r = self.http.get(f"{self.API}/user")
+        except httpx.HTTPError as e:
+            return {"ok": False, "detail": f"Could not reach ElevenLabs: {e.__class__.__name__}"}
+        if r.status_code in (401, 403):
+            return {"ok": False, "detail": "The API key was rejected."}
+        if r.status_code >= 300:
+            return {"ok": False, "detail": f"ElevenLabs returned HTTP {r.status_code}."}
+        sub = r.json().get("subscription") or {}
+        left = None
+        if "character_limit" in sub and "character_count" in sub:
+            left = sub["character_limit"] - sub["character_count"]
+        return {"ok": True, "detail": "Key accepted." + (f" {left:,} characters left this period." if left is not
+                                                          None else "")}
+
     def post_audio(self, path: str, body: dict, out: Path, params: dict | None = None) -> Path:
         def call() -> bytes:
             r = self.http.post(f"{self.API}{path}", json=body, params=params or {})
@@ -206,6 +284,16 @@ class ElevenLabsVoice(VoiceProvider):
     def pick_voice(self, name: str, description: str) -> str:
         return ELEVEN_VOICES[classify_voice(f"{name} {description}")]
 
+    def list_voices(self) -> list[dict]:
+        data = self.client.get_json("/voices")
+        out = []
+        for v in data.get("voices", [])[:200]:
+            labels = v.get("labels") or {}
+            desc = ", ".join(str(x) for x in (labels.get("gender"), labels.get("age"), labels.get("accent"),
+                                              labels.get("description") or labels.get("use_case")) if x)
+            out.append({"id": v.get("voice_id"), "name": v.get("name"), "description": desc})
+        return [v for v in out if v["id"]]
+
     def synthesize(self, *, text: str, voice: str, out: Path, operation: str = "voice") -> MediaResult:
         require(text, "text")
         if len(text) > 5000:
@@ -224,21 +312,23 @@ class ElevenLabsVoice(VoiceProvider):
 class ElevenLabsMusic(MusicProvider):
     name = "elevenlabs"
 
-    def __init__(self, client: ElevenLabsClient) -> None:
-        self.client = client
+    def __init__(self, client: ElevenLabsClient, model: str = "music_v1") -> None:
+        self.client, self.model = client, model
 
     def describe(self) -> dict:
-        return {"provider": "ElevenLabs Music", "model": "music_v1", "simulated": False}
+        return {"provider": "ElevenLabs Music", "model": self.model, "simulated": False}
 
     def compose(self, *, prompt: str, seconds: float, out: Path) -> MediaResult:
-        seconds = max(10.0, min(seconds, 300.0))
+        # POST /v1/music: music_length_ms must be 3,000-600,000; force_instrumental keeps vocals off the score
+        seconds = max(10.0, min(seconds, 600.0))
         started = time.monotonic()
-        self.client.post_audio("/music", {"prompt": prompt[:1500], "music_length_ms": int(seconds * 1000)}, out,
+        self.client.post_audio("/music", {"prompt": prompt[:1500], "music_length_ms": int(seconds * 1000),
+                                          "model_id": self.model, "force_instrumental": True}, out,
                                params={"output_format": "mp3_44100_128"})
-        return MediaResult(out, "audio/mpeg", Usage(self.name, "music", "music_v1", seconds, "seconds",
+        return MediaResult(out, "audio/mpeg", Usage(self.name, "music", self.model, seconds, "seconds",
                                                     costs.music_cost(seconds, False),
                                                     int((time.monotonic() - started) * 1000)),
-                           duration_sec=seconds, provider=self.name, model="music_v1")
+                           duration_sec=seconds, provider=self.name, model=self.model)
 
 
 class ElevenLabsSFX(SFXProvider):
@@ -251,9 +341,12 @@ class ElevenLabsSFX(SFXProvider):
         return {"provider": "ElevenLabs Sound Effects", "model": "sound-generation", "simulated": False}
 
     def generate(self, *, prompt: str, seconds: float, out: Path) -> MediaResult:
-        seconds = max(1.0, min(seconds, 22.0))
+        # POST /v1/sound-generation: duration_seconds must be 0.5-30
+        seconds = max(1.0, min(seconds, 30.0))
         started = time.monotonic()
-        self.client.post_audio("/sound-generation", {"text": prompt[:450], "duration_seconds": seconds}, out)
+        self.client.post_audio("/sound-generation", {"text": prompt[:450], "duration_seconds": seconds,
+                                                     "prompt_influence": 0.4}, out,
+                               params={"output_format": "mp3_44100_128"})
         return MediaResult(out, "audio/mpeg", Usage(self.name, "sfx", "sound-generation", seconds, "seconds",
                                                     costs.sfx_cost(seconds, False),
                                                     int((time.monotonic() - started) * 1000)),

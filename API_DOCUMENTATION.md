@@ -126,3 +126,15 @@ The local-mode endpoints return 404 when `AUTH_MODE=supabase`, where supabase-js
 - Signup: 10 per hour per IP. Login: 20 per 5 minutes per IP. Copyright reports: 5 per hour per IP.
 
 The limiter is in-process. Put a shared limiter (for example at the edge or in Redis) in front of multi-instance deployments.
+
+## Added in Phase 2
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/api/movies/{id}/usage` | owner | Usage breakdown: scenes produced, API calls by provider and step (cost, demo and failed calls), real vs demo asset counts, estimated and actual cost, credits held, refunded and consumed, failed jobs with errors |
+| GET | `/api/voices` | user | Voices for characters and the narrator: `{simulated, provider, default_narrator, voices: [{id, name, description}]}` (ElevenLabs library, or the demo voices) |
+| POST | `/api/admin/providers/check` | admin | One authenticated, non-generating request per configured provider: `{status, checks: {anthropic, replicate, elevenlabs: {ok, detail}}}` |
+
+Other changes:
+- `MovieSettings.narrator_voice` (optional provider voice id).
+- Assets now include `references` (`character_references`, `references_used`, `references_prompt_only`) on storyboard frames.

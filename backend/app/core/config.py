@@ -46,9 +46,18 @@ class Settings(BaseSettings):
     anthropic_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
     replicate_api_token: str = ""
     replicate_image_model: str = "black-forest-labs/flux-kontext-pro"
+    # used when a scene has two or more approved character references ("" = always single-reference)
+    replicate_multi_image_model: str = "flux-kontext-apps/multi-image-kontext-pro"
+    # video: "auto" = Replicate when REPLICATE_API_TOKEN is set, else the labelled demo renderer
+    video_provider: Literal["auto", "replicate", "demo"] = "auto"
     replicate_video_model: str = "kwaivgi/kling-v2.1"
+    replicate_video_mode: Literal["standard", "pro"] = "standard"
+    # input field names for a Replicate image-to-video model that has no built-in mapping
+    replicate_video_image_field: str = "start_image"
+    replicate_video_durations: str = "5,10"
     elevenlabs_api_key: str = ""
     elevenlabs_model: str = "eleven_multilingual_v2"
+    elevenlabs_music_model: str = "music_v1"
     elevenlabs_narrator_voice: str = "JBFqnCBsd6RMkjVDRZzb"
     provider_timeout_seconds: float = 120.0
     video_poll_timeout_seconds: float = 900.0

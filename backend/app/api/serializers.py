@@ -48,7 +48,9 @@ def asset(a: GeneratedAsset | None) -> dict | None:
     return {"id": str(a.id), "asset_type": a.asset_type, "url": url(a.storage_path), "mime_type": a.mime_type,
             "provider": a.provider, "model": a.model, "is_simulated": a.is_simulated,
             "duration_sec": float(a.duration_sec) if a.duration_sec is not None else None,
-            "created_at": _iso(a.created_at)}
+            "created_at": _iso(a.created_at),
+            "references": {k: a.metadata_[k] for k in ("character_references", "references_used",
+                                                       "references_prompt_only") if k in (a.metadata_ or {})}}
 
 
 def character(db: Session, c: Character) -> dict:

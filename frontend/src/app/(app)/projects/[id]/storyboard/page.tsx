@@ -6,7 +6,7 @@ import { useState } from "react";
 import { Check, CheckCheck, Clapperboard, Pencil, RefreshCw } from "lucide-react";
 import { JobProgress } from "@/components/job-progress";
 import { Gate, useProject } from "@/components/project";
-import { SimulatedBadge } from "@/components/status";
+import { AssetBadge } from "@/components/status";
 import { Badge, Button, Card, ErrorText, Field, Input, LinkButton, PageHeader, Skeleton, Textarea } from "@/components/ui";
 import { api } from "@/lib/api";
 import { duration } from "@/lib/format";
@@ -79,8 +79,17 @@ function SceneBoard({ s, job, maxRegen, onChange }: { s: SceneWithBoard; job?: J
         <div className="flex flex-col p-5">
           <div className="flex items-start justify-between gap-2">
             <div>
-              <h3 className="flex flex-wrap items-center gap-2 font-display text-xl text-paper">{s.title}<SimulatedBadge simulated={sb?.image?.is_simulated} /></h3>
+              <h3 className="flex flex-wrap items-center gap-2 font-display text-xl text-paper">
+                {s.title}
+                <span data-testid="frame-badge"><AssetBadge asset={sb?.image} pending={busy && job?.status !== "FAILED"} failed={job?.status === "FAILED"} /></span>
+              </h3>
               <p className="text-xs text-mute">Scene {s.scene_number} · {s.location} · {s.time_of_day} · {duration(s.duration_sec)}</p>
+              {sb?.image?.references?.character_references && sb.image.references.character_references.length > 0 && (
+                <p className="text-xs text-mute">
+                  Character references: {sb.image.references.character_references.join(", ")}
+                  {sb.image.references.references_prompt_only?.length ? ` (described only: ${sb.image.references.references_prompt_only.join(", ")})` : ""}
+                </p>
+              )}
             </div>
             {sb && !editing && <Button variant="ghost" onClick={() => setEditing(true)} aria-label={`Edit shots for scene ${s.scene_number}`}><Pencil className="size-4" /></Button>}
           </div>

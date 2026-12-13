@@ -75,6 +75,7 @@ export interface MovieSettings {
   subtitles: "burned" | "soft" | "off";
   preferred_ending: string;
   target_runtime_sec: number;
+  narrator_voice?: string;
   customized?: boolean;
   production_run?: number;
 }
@@ -202,6 +203,7 @@ export interface Asset {
   is_simulated: boolean;
   duration_sec: number | null;
   created_at: string;
+  references?: { character_references?: string[]; references_used?: number; references_prompt_only?: string[] };
 }
 
 export interface CharacterReference {
@@ -373,4 +375,45 @@ export interface Theatre {
     actual_cost_cents: number | null;
     scenes: number;
   };
+}
+
+export interface Voice {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface VoicesResponse {
+  simulated: boolean;
+  provider: string;
+  default_narrator: string;
+  voices: Voice[];
+}
+
+export interface UsageLine {
+  provider: string;
+  operation: string;
+  calls: number;
+  units: number;
+  unit_type: string;
+  cost_cents: number;
+  simulated_calls: number;
+  failed_calls: number;
+}
+
+export interface UsageResponse {
+  scenes: { total: number; produced: number; storyboarded: number };
+  api_usage: UsageLine[];
+  api_calls: number;
+  real_api_calls: number;
+  assets: { asset_type: string; real: number; demo: number }[];
+  cost: { estimated_cents: number | null; actual_cents: number };
+  credits: { held: number; refunded: number; consumed: number; balance: number };
+  failures: { failed_jobs: number; retries: number; recent: Job[] };
+  active_jobs: number;
+}
+
+export interface ProviderCheck {
+  ok: boolean | null;
+  detail: string;
 }

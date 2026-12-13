@@ -9,7 +9,7 @@ import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { bytes, credits, JOB_LABEL, relativeTime } from "@/lib/format";
 import { useAction, useResource } from "@/lib/hooks";
-import type { Job, Profile, ProvidersStatus } from "@/lib/types";
+import type { Job, Profile, ProviderCheck, ProvidersStatus } from "@/lib/types";
 
 interface Overview {
   users: number;
@@ -52,6 +52,34 @@ function Stat({ icon: Icon, label, value, tone }: { icon: typeof Users; label: s
   );
 }
 
+function ProviderCheckPanel() {
+  const act = useAction();
+  const [checks, setChecks] = useState<Record<string, ProviderCheck> | null>(null);
+  return (
+    <div className="mt-4 border-t border-line pt-4">
+      <Button
+        variant="secondary"
+        busy={act.busy}
+        onClick={() => act.run(async () => setChecks((await api<{ checks: Record<string, ProviderCheck> }>("/api/admin/providers/check", { method: "POST" })).checks))}
+      >
+        Test provider keys
+      </Button>
+      <p className="mt-1 text-xs text-mute">Makes one authenticated request per provider. Nothing is generated or billed.</p>
+      <ErrorText error={act.error} />
+      {checks && (
+        <ul className="mt-3 space-y-1.5 text-xs" data-testid="provider-checks">
+          {Object.entries(checks).map(([k, c]) => (
+            <li key={k} className="flex items-start gap-2">
+              <Badge tone={c.ok === true ? "ok" : c.ok === false ? "bad" : "neutral"}>{c.ok === true ? "ok" : c.ok === false ? "failed" : "not set"}</Badge>
+              <span><span className="capitalize text-paper">{k}</span> <span className="text-mute">{c.detail}</span></span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function OverviewTab() {
   const { data, error } = useResource<Overview>("/api/admin/overview");
   if (!data) return error ? <ErrorText error={error} /> : <Skeleton className="h-96" />;
@@ -82,6 +110,7 @@ function OverviewTab() {
               </li>
             ))}
           </ul>
+          <ProviderCheckPanel />
         </Card>
         <Card className="p-6">
           <h3 className="font-display text-lg text-paper">Job success rate</h3>

@@ -5,7 +5,8 @@ import { useState } from "react";
 import { Check, ImagePlus, Pencil, Plus, Trash2, UserRound } from "lucide-react";
 import { JobProgress } from "@/components/job-progress";
 import { Gate, useProject } from "@/components/project";
-import { SimulatedBadge } from "@/components/status";
+import { AssetBadge } from "@/components/status";
+import { useVoiceName, VoiceSelect } from "@/components/voice-select";
 import { Badge, Button, Card, ErrorText, Field, Input, Notice, PageHeader, Select, Skeleton, Textarea } from "@/components/ui";
 import { api } from "@/lib/api";
 import { useAction, useResource } from "@/lib/hooks";
@@ -31,6 +32,7 @@ function CharacterCard({ c, job, onChange }: { c: Character; job?: Job; onChange
   const act = useAction();
   const primary = c.references.find((r) => r.is_primary) ?? c.references[0];
   const busyJob = job && (job.status === "PENDING" || job.status === "PROCESSING");
+  const voiceName = useVoiceName(c.voice_id);
 
   return (
     <Card className={clsx("overflow-hidden", c.approved && "border-ok/30")}>
@@ -45,8 +47,10 @@ function CharacterCard({ c, job, onChange }: { c: Character; job?: Job; onChange
               <span className="text-xs">No reference yet</span>
             </div>
           )}
-          {primary?.asset?.is_simulated && (
-            <span className="absolute bottom-2 left-2"><SimulatedBadge simulated what="Demo placeholder" /></span>
+          {(primary?.asset || busyJob || job?.status === "FAILED") && (
+            <span className="absolute bottom-2 left-2" data-testid="portrait-badge">
+              <AssetBadge asset={primary?.asset} pending={!!busyJob} failed={!busyJob && job?.status === "FAILED"} />
+            </span>
           )}
         </div>
         <div className="flex flex-col p-5">
@@ -78,6 +82,9 @@ function CharacterCard({ c, job, onChange }: { c: Character; job?: Job; onChange
                   )}
                 </Field>
               ))}
+              <Field label="Character voice">
+                <VoiceSelect value={draft.voice_id ?? c.voice_id ?? ""} onChange={(v) => setDraft((d) => ({ ...d, voice_id: v }))} />
+              </Field>
               <ErrorText error={act.error} />
               <div className="flex justify-end gap-2">
                 <Button variant="ghost" onClick={() => { setEditing(false); setDraft({}); }}>Cancel</Button>
@@ -107,6 +114,10 @@ function CharacterCard({ c, job, onChange }: { c: Character; job?: Job; onChange
                     </div>
                   ) : null,
                 )}
+                <div>
+                  <dt className="text-[11px] uppercase tracking-wider text-mute">Assigned voice</dt>
+                  <dd className="text-soft" data-testid="assigned-voice">{voiceName ?? "Automatic"}</dd>
+                </div>
               </dl>
 
               {c.references.length > 1 && (

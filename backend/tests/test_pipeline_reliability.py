@@ -217,3 +217,59 @@ def test_copyright_report_and_takedown(client):
     assert client.get("/api/admin/copyright-reports",
                       headers={"Authorization": f"Bearer {login['access_token']}"}).status_code == 403
     del admin
+
+
+def test_corrupt_provider_output_is_never_marked_produced(client, paid_video, monkeypatch):
+    """A provider that 'succeeds' but returns an unreadable file: nothing is stored or billed, the scene is not
+    marked produced and the movie never reaches 'completed'."""
+    paid_video.fail_times = 0
+    orig = FlakyPaidVideo.generate
+
+    def corrupt(self, **kw):
+        res = orig(self, **kw)
+        res.path.write_bytes(b"\x00\x00\x00\x18ftypmp42 truncated")
+        return res
+
+    monkeypatch.setattr(FlakyPaidVideo, "generate", corrupt)
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "max_job_retries", 1)
+    acct, movie_id = _ready_demo_project(client)
+    h = acct["headers"]
+    est = client.get(f"/api/movies/{movie_id}/production/estimate", headers=h).json()
+    client.post(f"/api/movies/{movie_id}/production", headers=h,
+                json={"confirm_token": est["confirm_token"], "accept_cost": True})
+    run_jobs()
+    m = client.get(f"/api/movies/{movie_id}", headers=h).json()
+    assert m["status"] == "failed"
+    with SessionLocal() as db:
+        mid = uuid.UUID(movie_id)
+        assert db.scalar(select(func.count()).select_from(GeneratedAsset).where(
+            GeneratedAsset.movie_id == mid, GeneratedAsset.asset_type == "video_clip")) == 0
+        assert db.scalar(select(func.count()).select_from(UsageRecord).where(
+            UsageRecord.movie_id == mid, UsageRecord.provider == "fakepaid")) == 0
+    sp = client.get(f"/api/movies/{movie_id}/screenplay", headers=h).json()["screenplay"]
+    assert all(s["status"] != "produced" for s in sp["scenes"])
+    usage = client.get(f"/api/movies/{movie_id}/usage", headers=h).json()
+    assert usage["failures"]["failed_jobs"] >= 1 and usage["scenes"]["produced"] == 0
+    assert usage["credits"]["consumed"] == 0  # the hold was refunded in full
+
+
+def test_usage_breakdown_after_paid_production(client, paid_video):
+    acct, movie_id = _ready_demo_project(client)
+    h = acct["headers"]
+    est = client.get(f"/api/movies/{movie_id}/production/estimate", headers=h).json()
+    client.post(f"/api/movies/{movie_id}/production", headers=h,
+                json={"confirm_token": est["confirm_token"], "accept_cost": True})
+    run_jobs()
+    u = client.get(f"/api/movies/{movie_id}/usage", headers=h).json()
+    assert u["scenes"]["produced"] == u["scenes"]["total"] == 8
+    video = next(x for x in u["api_usage"] if x["provider"] == "fakepaid")
+    assert video["calls"] >= 8 and video["cost_cents"] > 0 and video["simulated_calls"] == 0
+    assert u["cost"]["actual_cents"] == u["credits"]["consumed"] > 0
+    clips = next(a for a in u["assets"] if a["asset_type"] == "video_clip")
+    assert clips["real"] >= 8 and clips["demo"] == 0
+    voices = next(a for a in u["assets"] if a["asset_type"] == "voice")
+    assert voices["demo"] > 0 and voices["real"] == 0
+    assert u["failures"]["retries"] >= 1  # the first video call failed transiently and was retried
+    other = signup(client)
+    assert client.get(f"/api/movies/{movie_id}/usage", headers=other["headers"]).status_code == 404

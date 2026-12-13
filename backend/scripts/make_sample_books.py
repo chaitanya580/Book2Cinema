@@ -85,11 +85,31 @@ def make_epub(out: Path) -> Path:
     return out
 
 
+def make_unseen_pdf(out: Path) -> Path:
+    """A second public-domain story with no curated data and no PDF metadata ("Robert of Sicily",
+    Sara Cone Bryant, 1918): the app has to read everything, title and author included, from the page."""
+    from fpdf import FPDF
+    src = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "robert_of_sicily.txt"
+    title, byline, *paras = [" ".join(p.split()) for p in src.read_text().split("\n\n") if p.strip()]
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Times", "B", 20)
+    pdf.multi_cell(180, 11, title, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Times", "I", 11)
+    pdf.multi_cell(180, 7, byline, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Times", size=11)
+    for p in paras:
+        pdf.multi_cell(180, 6, p, new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(3)
+    pdf.output(str(out))
+    return out
+
+
 def main(dest: str) -> None:
     d = Path(dest)
     d.mkdir(parents=True, exist_ok=True)
     for f in (make_pdf(d / "elves_and_the_shoemaker.pdf"), make_epub(d / "elves_and_the_shoemaker.epub"),
-              make_docx(d / "elves_and_the_shoemaker.docx")):
+              make_docx(d / "elves_and_the_shoemaker.docx"), make_unseen_pdf(d / "robert_of_sicily.pdf")):
         print(f"wrote {f} ({f.stat().st_size:,} bytes)")
 
 
