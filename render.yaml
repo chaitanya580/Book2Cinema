@@ -1,0 +1,59 @@
+# Render Blueprint: API web service + background worker, both from backend/Dockerfile.
+# Database, auth and storage live in Supabase (see DEPLOYMENT.md). Secrets are set in the Render
+# dashboard (sync: false) and never committed.
+envVarGroups:
+  - name: book2cinema-backend
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: AUTH_MODE
+        value: supabase
+      - key: STORAGE_BACKEND
+        value: supabase
+      - key: STORAGE_BUCKET
+        value: book2cinema
+      - key: DB_AUTO_CREATE
+        value: "false"
+      - key: APP_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: PUBLIC_API_URL
+        sync: false
+      - key: FRONTEND_ORIGINS
+        sync: false
+      - key: ADMIN_EMAILS
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: REPLICATE_API_TOKEN
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+
+services:
+  - type: web
+    name: book2cinema-api
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - fromGroup: book2cinema-backend
+
+  - type: worker
+    name: book2cinema-worker
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerCommand: python -m app.worker
+    plan: standard
+    envVars:
+      - fromGroup: book2cinema-backend

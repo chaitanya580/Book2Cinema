@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink: #07070a;
+  --color-night: #0d0d12;
+  --color-panel: #13131a;
+  --color-panel-2: #1a1a23;
+  --color-line: #262632;
+  --color-mute: #8b8b9a;
+  --color-soft: #c4c4cf;
+  --color-paper: #f3efe6;
+  --color-gold: #e3b257;
+  --color-gold-2: #f4d394;
+  --color-ember: #d9653b;
+  --color-ok: #5bbf8a;
+  --color-warn: #e9a23b;
+  --color-bad: #e5566b;
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-fraunces), ui-serif, Georgia, serif;
+  --animate-shimmer: shimmer 2.2s linear infinite;
+  --animate-rise: rise 0.6s ease-out both;
+}
+
+@keyframes shimmer {
+  from { background-position: -200% 0; }
+  to { background-position: 200% 0; }
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+
+html { color-scheme: dark; }
+
+body {
+  background: var(--color-ink);
+  color: var(--color-paper);
+  font-family: var(--font-sans);
+}
+
+/* Soft projector glow + film grain behind everything. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(1200px 600px at 50% -10%, rgb(227 178 87 / 0.10), transparent 60%),
+    radial-gradient(800px 500px at 100% 100%, rgb(217 101 59 / 0.06), transparent 60%);
+}
+body::after {
+  content: "";
+  position: fixed;
+  inset: -50%;
+  pointer-events: none;
+  z-index: 50;
+  opacity: 0.045;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+.font-display { font-family: var(--font-display); letter-spacing: -0.01em; }
+
+.text-gradient-gold {
+  background: linear-gradient(100deg, var(--color-gold-2), var(--color-gold) 40%, var(--color-ember));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.skeleton {
+  background: linear-gradient(90deg, #15151c 25%, #20202a 50%, #15151c 75%);
+  background-size: 200% 100%;
+  animation: var(--animate-shimmer);
+}
+
+.letterbox { box-shadow: inset 0 28px 0 #000, inset 0 -28px 0 #000; }
+
+input, textarea, select { font: inherit; }
+
+::selection { background: rgb(227 178 87 / 0.35); }
+
+:focus-visible { outline: 2px solid var(--color-gold); outline-offset: 2px; }

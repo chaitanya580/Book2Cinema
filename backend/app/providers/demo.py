@@ -46,6 +46,11 @@ def _font(size: int, bold: bool = False, serif: bool = False) -> ImageFont.Image
     return ImageFont.load_default()
 
 
+def _font_path(bold: bool = False) -> str | None:
+    name = "DejaVuSans" + ("-Bold" if bold else "") + ".ttf"
+    return next((str(d / name) for d in FONT_DIRS if (d / name).exists()), None)
+
+
 def _seed(text: str) -> int:
     return int(hashlib.sha256(text.encode()).hexdigest()[:8], 16)
 
@@ -160,8 +165,16 @@ class DemoVideo(VideoProvider):
         n = max(1, int(duration_sec * fps))
         move = self.MOVES[motion_hint % len(self.MOVES)].format(n=n)
         out.parent.mkdir(parents=True, exist_ok=True)
-        ffmpeg.run(["-loop", "1", "-i", str(start_image), "-vf",
-                    f"scale={w * 2}:{h * 2},zoompan={move}:d={n}:s={w}x{h}:fps={fps},format=yuv420p",
+        # Demo storyboard frames have a title band (top 11%) and a caption band (bottom 20%). Move the camera over
+        # the art only, so the caption never fights the real subtitles, and stamp a fixed watermark that stays in
+        # frame for the whole clip (the frame's own label would be cropped by the zoom).
+        font = _font_path(bold=True)
+        mark = (f",drawtext=fontfile='{font}':text='DEMO PLACEHOLDER - NOT AI-GENERATED':x=w-tw-{w // 40}:"
+                f"y={h // 30}:fontsize={max(12, h // 34)}:fontcolor=white:box=1:boxcolor=0xC0392B@0.85:"
+                f"boxborderw={max(4, h // 90)}") if font else ""
+        vf = (f"crop=iw:ih*0.69:0:ih*0.11,scale={w * 2}:{h * 2}:force_original_aspect_ratio=increase,"
+              f"crop={w * 2}:{h * 2},zoompan={move}:d={n}:s={w}x{h}:fps={fps}{mark},format=yuv420p")
+        ffmpeg.run(["-loop", "1", "-i", str(start_image), "-vf", vf,
                     "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", str(out)])
         return MediaResult(out, "video/mp4", _demo_usage("video_clip", duration_sec, "seconds"),
                            duration_sec=duration_sec, is_simulated=True, provider=self.name)

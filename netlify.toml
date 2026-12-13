@@ -1,0 +1,17 @@
+# Netlify builds the Next.js frontend (the Next.js runtime is detected automatically).
+[build]
+  base = "frontend"
+  command = "npm run build"
+  publish = ".next"
+
+[build.environment]
+  NODE_VERSION = "22"
+  # Set NEXT_PUBLIC_API_URL, NEXT_PUBLIC_AUTH_MODE, NEXT_PUBLIC_SUPABASE_URL and
+  # NEXT_PUBLIC_SUPABASE_ANON_KEY in the Netlify UI. They are public values; never put provider keys here.
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"

@@ -209,7 +209,8 @@ def list_characters(book_id: uuid.UUID, user: Profile = Depends(current_user), d
                                                   GenerationJob.job_type == "generate_character_image",
                                                   GenerationJob.status.in_(queue.ACTIVE))).all()
     return {"characters": [ser.character(db, c) for c in chars],
-            "active_jobs": [ser.job(j) for j in jobs if j.payload.get("book_id") == str(book.id)]}
+            "active_jobs": [{**ser.job(j), "character_id": j.payload.get("character_id")}
+                            for j in jobs if j.payload.get("book_id") == str(book.id)]}
 
 
 @router.post("/books/{book_id}/characters", status_code=201)
